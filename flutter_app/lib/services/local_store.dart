@@ -13,6 +13,13 @@ class LocalStore {
     _box = await Hive.openBox<String>(_boxName);
   }
 
+  /// Tests only: a store in a plain folder (no Flutter path provider).
+  static Future<void> initForTest(String directory) async {
+    if (_box != null) return;
+    Hive.init(directory);
+    _box = await Hive.openBox<String>(_boxName);
+  }
+
   static String? getString(String key) => _box?.get(key);
 
   static Future<void> setString(String key, String? value) async {

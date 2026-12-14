@@ -27,11 +27,22 @@ export function getToken() {
   return memoryToken;
 }
 
+// Obsolete student "wallet" secrets (removed in Stage 5). The server never
+// sends them; an account cached by an older version of the app may still
+// hold them in this browser, so they are dropped whenever the user is read or saved.
+const WALLET_SECRET_FIELDS = ['privateKeyHex', 'seedPhrase', 'mnemonic', 'recoveryPhrase', 'walletPrivateKey', 'privateKey', 'seedBackup'];
+function withoutWalletSecrets(user) {
+  if (!user || typeof user !== 'object') return user;
+  const clean = { ...user };
+  for (const k of WALLET_SECRET_FIELDS) delete clean[k];
+  return clean;
+}
+
 // Signing out (token = null) also drops the refresh token.
 export function setSession(token, user) {
   memoryToken = token || null;
   safeSet(TOKEN_KEY, memoryToken);
-  safeSet(USER_KEY, user ? JSON.stringify(user) : null);
+  safeSet(USER_KEY, user ? JSON.stringify(withoutWalletSecrets(user)) : null);
   if (!memoryToken) {
     refreshToken = null;
     safeSet(REFRESH_KEY, null);
@@ -49,7 +60,9 @@ function adoptTokens(token, nextRefresh) {
 
 export function getSavedUser() {
   try {
-    return memoryToken ? JSON.parse(safeGet(USER_KEY) || 'null') : null;
+    const raw = JSON.parse(safeGet(USER_KEY) || 'null');
+    if (raw && WALLET_SECRET_FIELDS.some((k) => k in raw)) safeSet(USER_KEY, JSON.stringify(withoutWalletSecrets(raw)));
+    return memoryToken ? withoutWalletSecrets(raw) : null;
   } catch {
     return null;
   }
@@ -254,7 +267,7 @@ export async function apiJson(path, { method = 'GET', body, ...rest } = {}) {
   } catch {
     // empty body
   }
-  // Every sign-in route (login, register, Google/Apple, demo, wallet recovery)
+  // Every sign-in route (login, register, Google, demo)
   // returns a token pair; keep the refresh token without each screen handling it.
   if (res.ok && data.token && data.refreshToken) adoptTokens(data.token, data.refreshToken);
   if (!res.ok) {
@@ -264,4 +277,33 @@ export async function apiJson(path, { method = 'GET', body, ...rest } = {}) {
     throw err;
   }
   return data;
+}
+
+// ---------------------------------------------------------------------------
+// Original certificate files (Stage 4). The server checks who may see the
+// file and returns a 2-minute viewing grant; the file is then fetched with the
+// session and the grant in headers (never in a URL) and shown from memory.
+// Returns { meta, blob }.
+// ---------------------------------------------------------------------------
+export async function fetchOriginal(credentialId) {
+  const meta = await apiJson(`/api/credentials/${encodeURIComponent(credentialId)}/original`);
+  const res = await apiFetch(meta.access.contentPath, { headers: { 'X-Original-Grant': meta.access.grant }, timeoutMs: 60000, cache: 'no-store' });
+  if (!res.ok) {
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      // not JSON
+    }
+    const err = new Error(data.error || `Could not open the original (${res.status}).`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  const bytes = await res.blob();
+  return { meta, blob: new Blob([bytes], { type: meta.original.mimeType }) };
+}
+
+export function setOriginalSharing(credentialId, shared) {
+  return apiJson(`/api/credentials/${encodeURIComponent(credentialId)}/original/sharing`, { method: 'PATCH', body: { shared } });
 }

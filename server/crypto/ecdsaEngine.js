@@ -77,15 +77,42 @@ function toHex64(bigIntVal) {
   return bigIntVal.toString(16).padStart(64, '0');
 }
 
-const REGISTRAR_SECRET_SEED =
-  process.env.REGISTRAR_PRIVATE_SEED || 'TRUSTTRACE-REGISTRAR-SECP256R1-MASTER-KEY-2026';
-const d_I_Hash = crypto.createHash('sha256').update(REGISTRAR_SECRET_SEED).digest('hex');
-const d_I = mod(BigInt('0x' + d_I_Hash), N - 1n) + 1n;
-const Q_I = scalarMultiply(d_I, G);
+// ---------------------------------------------------------------------------
+// LEGACY registrar key — VERIFICATION ONLY (Stage 5).
+//
+// Credentials issued before Stage 5 were signed with one shared registrar key
+// derived from a seed whose development default is public (it is in this
+// repository), so such a signature proves nothing about who issued them; the
+// registry record does. This module can only VERIFY with that key: there is
+// no function that signs with it. New credentials are signed only with the
+// issuing institution's own key (server/crypto/institutionKeys.js).
+// A deployment that used a private REGISTRAR_PRIVATE_SEED keeps it set only so
+// its own legacy credentials stay verifiable.
+// ---------------------------------------------------------------------------
+const DEFAULT_REGISTRAR_SEED = 'TRUSTTRACE-REGISTRAR-SECP256R1-MASTER-KEY-2026';
 
-export const ISSUER_DID = 'did:trusttrace:university-registrar';
+export function registrarKeyStatus(env = process.env) {
+  const seed = (env.REGISTRAR_PRIVATE_SEED || '').trim();
+  return { isDefault: !seed || seed === DEFAULT_REGISTRAR_SEED, legacyOnly: true };
+}
+
+// The legacy public key (the private scalar is used once here and not kept).
+const Q_I = (() => {
+  const seed = (process.env.REGISTRAR_PRIVATE_SEED || '').trim() || DEFAULT_REGISTRAR_SEED;
+  const d = mod(BigInt('0x' + crypto.createHash('sha256').update(seed).digest('hex')), N - 1n) + 1n;
+  return scalarMultiply(d, G);
+})();
+export const LEGACY_PUBLIC_KEY_HEX = `04${toHex64(Q_I.x)}${toHex64(Q_I.y)}`;
+
+export const LEGACY_ISSUER_DID = 'did:trusttrace:university-registrar';
+export const LEGACY_KEY_ID = `${LEGACY_ISSUER_DID}#key-secp256r1-1`;
+// Kept for older imports: this is the LEGACY issuer, never used for new credentials.
+export const ISSUER_DID = LEGACY_ISSUER_DID;
 export const ISSUER_NAME = 'University Registrar Office — Global Trust Registry';
 
+export const isLegacyCredential = (vc) => !vc?.schema && (vc?.proof?.verificationMethod === LEGACY_KEY_ID || vc?.issuer === LEGACY_ISSUER_DID);
+
+/** DID document of the legacy registrar key (verification only, status "legacy"). */
 export function getIssuerDIDDocument() {
   const pubKeyUncompressed = `04${toHex64(Q_I.x)}${toHex64(Q_I.y)}`;
   return {
@@ -111,7 +138,8 @@ export function getIssuerDIDDocument() {
         }
       }
     ],
-    assertionMethod: [`${ISSUER_DID}#key-secp256r1-1`]
+    assertionMethod: [],
+    trusttraceKeyStatus: 'legacy-verification-only'
   };
 }
 
@@ -153,68 +181,54 @@ export function generateIpfsCid(jsonString) {
   return encoded;
 }
 
-export function signVerifiableCredential(claimPayload) {
-  const { canonical, sha256Hex, bytes32Hash, zBigInt } = computeCredentialHash(claimPayload);
-  const z = mod(zBigInt, N);
-
-  const kSeed = crypto
-    .createHmac('sha256', REGISTRAR_SECRET_SEED)
-    .update(sha256Hex + Date.now().toString())
-    .digest('hex');
-  const k = mod(BigInt('0x' + kSeed), N - 2n) + 1n;
-
-  const kG = scalarMultiply(k, G);
-  const r = mod(kG.x, N);
-  const kInv = modInverse(k, N);
-  const s = mod(kInv * mod(z + mod(r * d_I, N), N), N);
-
-  const rHex = toHex64(r);
-  const sHex = toHex64(s);
-
-  const jwsHeader = Buffer.from(
-    JSON.stringify({ alg: 'ES256', crv: 'secp256r1', kid: `${ISSUER_DID}#key-secp256r1-1` })
-  ).toString('base64url');
-  const jwsSig = Buffer.from(rHex + sHex, 'hex').toString('base64url');
-  const jwsCompact = `${jwsHeader}..${jwsSig}`;
-
-  const signatureProof = {
-    type: 'EcdsaSecp256r1Signature2020',
-    created: new Date().toISOString(),
-    verificationMethod: `${ISSUER_DID}#key-secp256r1-1`,
-    proofPurpose: 'assertionMethod',
-    curve: 'secp256r1',
-    hashZ: `0x${sha256Hex}`,
-    r: `0x${rHex}`,
-    s: `0x${sHex}`,
-    jwsSignature: jwsCompact
-  };
-
-  const verifiableCredential = {
-    '@context': [
-      'https://www.w3.org/ns/credentials/v2',
-      'https://w3id.org/security/suites/jws-2020/v1'
-    ],
-    id: claimPayload.id || `urn:uuid:${crypto.randomUUID()}`,
-    type: ['VerifiableCredential', 'MicroCredentialBadge', 'SoulboundAchievement'],
-    issuer: ISSUER_DID,
-    issuerName: ISSUER_NAME,
-    issuanceDate: claimPayload.issuanceDate,
-    credentialSubject: claimPayload.credentialSubject,
-    proof: signatureProof
-  };
-
-  const ipfsCid = generateIpfsCid(JSON.stringify(verifiableCredential));
-
+/**
+ * ECDSA P-256 verification arithmetic with any public key, returning the
+ * intermediate values the "Technical Proof" screen shows. hashHex is the
+ * SHA-256 of the signed bytes; publicKeyHex is uncompressed (04‖x‖y).
+ */
+export function ecdsaMathSteps(hashHex, rHex, sHex, publicKeyHex) {
+  const z = mod(BigInt('0x' + String(hashHex).replace(/^0x/, '')), N);
+  let r = 0n;
+  let s = 0n;
+  try {
+    r = BigInt('0x' + (String(rHex || '').replace(/^0x/, '') || '0'));
+    s = BigInt('0x' + (String(sHex || '').replace(/^0x/, '') || '0'));
+  } catch {
+    // malformed → invalid
+  }
+  const hex = String(publicKeyHex || '').replace(/^0x/, '');
+  const Q = hex.length === 130 && hex.startsWith('04') ? { x: BigInt('0x' + hex.slice(2, 66)), y: BigInt('0x' + hex.slice(66)) } : null;
+  let w = 0n;
+  let u1 = 0n;
+  let u2 = 0n;
+  let X = null;
+  let valid = false;
+  if (Q && r > 0n && r < N && s > 0n && s < N) {
+    w = modInverse(s, N);
+    u1 = mod(z * w, N);
+    u2 = mod(r * w, N);
+    X = pointAdd(scalarMultiply(u1, G), scalarMultiply(u2, Q));
+    valid = Boolean(X) && mod(X.x, N) === r;
+  }
   return {
-    verifiableCredential,
-    credentialHash: bytes32Hash,
-    sha256Hex,
-    ipfsCid,
-    signatureProof,
-    canonical
+    valid,
+    publicKeyQx: Q ? `0x${toHex64(Q.x)}` : '0x0',
+    publicKeyQy: Q ? `0x${toHex64(Q.y)}` : '0x0',
+    equations: {
+      z: `0x${toHex64(z)}`,
+      r: `0x${toHex64(r)}`,
+      s: `0x${toHex64(s)}`,
+      w_invS: `0x${toHex64(w)}`,
+      u1: `0x${toHex64(u1)}`,
+      u2: `0x${toHex64(u2)}`,
+      Xx_mod_n: `0x${toHex64(X ? mod(X.x, N) : 0n)}`,
+      Xy: X ? `0x${toHex64(X.y)}` : '0x0',
+      congruenceCheck: `X_x ≡ r (mod n) -> ${valid ? 'EQUAL (VERIFIED)' : 'MISMATCH (TAMPERED)'}`
+    }
   };
 }
 
+/** Verifies a LEGACY (pre-Stage-5) credential with the legacy registrar key. */
 export function verifyVerifiableCredentialMath(
   vcPayload,
   onChainHashBytes32 = null,
@@ -278,8 +292,11 @@ export function verifyVerifiableCredentialMath(
       },
       step2_didResolution: {
         passed: true,
-        issuerDid: ISSUER_DID,
+        issuerDid: LEGACY_ISSUER_DID,
         issuerName: ISSUER_NAME,
+        keyId: LEGACY_KEY_ID,
+        signatureFormat: 'legacy (pre-Stage 5, shared registrar key)',
+        legacy: true,
         curve: 'secp256r1 (NIST P-256)',
         publicKeyQx: `0x${toHex64(Q_I.x)}`,
         publicKeyQy: `0x${toHex64(Q_I.y)}`
@@ -321,39 +338,19 @@ export function verifyVerifiableCredentialMath(
   };
 }
 
-const BIP39_WORDS = [
-  'academy', 'anchor', 'arch', 'atlas', 'badge', 'beacon', 'block', 'cipher',
-  'canvas', 'circuit', 'cluster', 'cobalt', 'compass', 'cosmos', 'crystal', 'curve',
-  'delta', 'digital', 'domain', 'dynamic', 'eclipse', 'ember', 'engine', 'entropy',
-  'epoch', 'ether', 'falcon', 'fiber', 'forge', 'fractal', 'galaxy', 'genesis',
-  'glacier', 'graph', 'harbor', 'hash', 'helix', 'horizon', 'identity', 'index',
-  'ivory', 'jade', 'kernel', 'key', 'kinetic', 'lattice', 'ledger', 'link',
-  'logic', 'lumen', 'matrix', 'merkle', 'metric', 'micro', 'mirror', 'module',
-  'nebula', 'network', 'nexus', 'node', 'nova', 'oasis', 'orbit', 'origin'
-];
+// ---------------------------------------------------------------------------
+// Holder identities (Stage 5). A student's DID is a random pseudonymous
+// reference — no student ID, email or name — and the wallet address is random
+// too (it used to be derived from the email and student ID). There is no
+// student private key or recovery phrase: TrustTrace never had a use for
+// them, and they are no longer created or kept.
+// ---------------------------------------------------------------------------
+export const SUBJECT_DID_PREFIX = 'did:trusttrace:subject:';
+export const isPseudonymousDid = (did) => /^did:trusttrace:subject:[a-f0-9]{32}$/.test(String(did || ''));
 
-export function generateStudentWalletIdentity(emailOrSeed, studentId = 'STU-2026-001') {
-  const hash = crypto
-    .createHash('sha256')
-    .update(`${emailOrSeed}:${studentId}:trusttrace`)
-    .digest();
-  const walletAddress = '0x' + hash.subarray(0, 20).toString('hex');
-  const privateKeyHex = '0x' + crypto.createHash('sha256').update(hash).digest('hex');
-  const words = [];
-  for (let i = 0; i < 12; i++) {
-    const idx = hash[i] % BIP39_WORDS.length;
-    words.push(BIP39_WORDS[idx]);
-  }
-  const cleanId = (studentId || walletAddress.slice(2, 10))
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
-  const did = `did:trusttrace:student:${cleanId}`;
-
+export function newHolderIdentity() {
   return {
-    did,
-    walletAddress,
-    privateKeyHex,
-    seedPhrase: words.join(' '),
-    publicKeyHex: '0x04' + crypto.createHash('sha256').update(privateKeyHex).digest('hex')
+    did: `${SUBJECT_DID_PREFIX}${crypto.randomBytes(16).toString('hex')}`,
+    walletAddress: '0x' + crypto.randomBytes(20).toString('hex')
   };
 }

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -98,7 +99,7 @@ void main() {
     });
   });
 
-  group('Google & Apple buttons', () {
+  group('Google sign-in button (Apple removed)', () {
     Future<void> pumpAuth(WidgetTester tester, Map<String, dynamic> providers) async {
       tester.view.physicalSize = const Size(390 * 3, 844 * 3);
       tester.view.devicePixelRatio = 3;
@@ -111,7 +112,7 @@ void main() {
     }
 
     testWidgets('development server without client IDs: disabled buttons + setup note', (tester) async {
-      await pumpAuth(tester, {'google': {'enabled': false}, 'apple': {'enabled': false}, 'setupHints': true});
+      await pumpAuth(tester, {'google': {'enabled': false}, 'setupHints': true});
       expect(find.text('Continue with Google'), findsOneWidget);
       expect(find.textContaining('not set up on this server'), findsOneWidget);
       final button = tester.widget<OutlinedButton>(find.ancestor(of: find.text('Continue with Google'), matching: find.byWidgetPredicate((w) => w is OutlinedButton)));
@@ -120,7 +121,7 @@ void main() {
     });
 
     testWidgets('production without client IDs: hidden', (tester) async {
-      await pumpAuth(tester, {'google': {'enabled': false}, 'apple': {'enabled': false}, 'setupHints': false});
+      await pumpAuth(tester, {'google': {'enabled': false}, 'setupHints': false});
       expect(find.text('Continue with Google'), findsNothing);
     });
 
@@ -130,7 +131,7 @@ void main() {
         if (!req.url.path.endsWith('/auth/providers')) return json(404, {});
         calls++;
         if (calls == 1) throw http.ClientException('No route to host');
-        return json(200, {'google': {'enabled': true, 'webClientId': 'x', 'iosClientId': 'y'}, 'apple': {'enabled': false}, 'setupHints': false});
+        return json(200, {'google': {'enabled': true, 'webClientId': 'x', 'iosClientId': 'y'}, 'setupHints': false});
       });
       await http.runWithClient(() async {
         tester.view.physicalSize = const Size(390 * 3, 844 * 3);
@@ -148,10 +149,17 @@ void main() {
     });
 
     testWidgets('configured Google: enabled button, no setup note', (tester) async {
-      await pumpAuth(tester, {'google': {'enabled': true, 'webClientId': 'x', 'iosClientId': 'y'}, 'apple': {'enabled': false}, 'setupHints': false});
+      await pumpAuth(tester, {'google': {'enabled': true, 'webClientId': 'x', 'iosClientId': 'y'}, 'setupHints': false});
       final button = tester.widget<OutlinedButton>(find.ancestor(of: find.text('Continue with Google'), matching: find.byWidgetPredicate((w) => w is OutlinedButton)));
       expect(button.onPressed, isNotNull);
       expect(find.textContaining('not set up on this server'), findsNothing);
+    });
+
+    testWidgets('no Apple button, even if an older server still reports Apple', (tester) async {
+      await pumpAuth(tester, {'google': {'enabled': true, 'webClientId': 'x', 'iosClientId': 'y'}, 'apple': {'enabled': true, 'serviceId': 'z'}, 'setupHints': true});
+      expect(find.text('Continue with Google'), findsOneWidget);
+      expect(find.textContaining('Apple'), findsNothing);
+      expect(find.textContaining('APPLE_'), findsNothing);
     });
   });
 
@@ -179,21 +187,64 @@ void main() {
       expect(shareLink('https://trusttrace.app', 'abcd2345'), 'https://trusttrace.app/v/abcd2345');
     });
 
-    testWidgets('share sheet defaults to Quick scan and switches to Offline QR', (tester) async {
+    testWidgets('share sheet: Quick scan shows a server-issued expiring link; Offline QR carries no personal identifiers', (tester) async {
       tester.view.physicalSize = const Size(375 * 3, 812 * 3);
       tester.view.devicePixelRatio = 3;
       addTearDown(tester.view.reset);
-      final student = {'id': 'u1', 'name': 'Nur Aisyah', 'did': 'did:trusttrace:student:1', 'shareCode': 'abcd2345'};
-      await tester.pumpWidget(MaterialApp(
-        theme: TrustTraceTheme.lightTheme,
-        home: Scaffold(body: ShareQrSheet(student: student, credentials: const [])),
-      ));
-      expect(find.textContaining('/v/abcd2345'), findsOneWidget);
-      expect(find.textContaining('Scans instantly'), findsOneWidget);
-      await tester.tap(find.text('Offline QR'));
-      await tester.pumpAndSettle();
+      final student = {'id': 'u1', 'name': 'Nur Aisyah', 'did': 'did:trusttrace:student:a21ec0001', 'studentId': 'A21EC0001', 'shareCode': 'abcd2345'};
+      final requests = <http.Request>[];
+      final client = MockClient((req) async {
+        requests.add(req);
+        return json(200, {'ok': true, 'code': 'k7m2p9qx', 'path': '/v/k7m2p9qx', 'expiresAt': '2026-12-30T00:00:00.000Z'});
+      });
+      await http.runWithClient(() async {
+        await tester.pumpWidget(MaterialApp(
+          theme: TrustTraceTheme.lightTheme,
+          home: Scaffold(body: ShareQrSheet(student: student, credentials: const [])),
+        ));
+        await tester.pump();
+        await tester.pump();
+      }, () => client);
+      final shareRequests = requests.where((r) => r.url.path.endsWith('/share-links')).toList();
+      expect(shareRequests.single.method, 'POST');
+      expect(jsonDecode(shareRequests.single.body), {'kind': 'portfolio'});
+      // Booth mode check (GET /network): the only other request.
+      expect(requests.where((r) => !r.url.path.endsWith('/share-links')).map((r) => r.url.path), everyElement(endsWith('/network')));
+      expect(find.textContaining('/v/k7m2p9qx'), findsOneWidget, reason: 'the new expiring code, not the old permanent one');
       expect(find.textContaining('/v/abcd2345'), findsNothing);
-      expect(find.textContaining('links to your profile only'), findsOneWidget);
+      expect(find.textContaining('expires on'), findsOneWidget);
+      // Both QR types (Stage 5); Quick scan is the default.
+      expect(find.text('Quick scan'), findsOneWidget);
+      expect(find.text('Offline QR'), findsOneWidget);
+      expect(find.textContaining('A21EC0001'), findsNothing);
+      await tester.tap(find.text('Offline QR'));
+      await tester.pump();
+      expect(find.textContaining('No issued credentials in the current format yet'), findsOneWidget, reason: 'no v2 credentials → nothing to embed');
+      expect(find.textContaining('A21EC0001'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Offline QR embeds signed v2 credentials only — never the name, student ID or DID', (tester) async {
+      tester.view.physicalSize = const Size(375 * 3, 812 * 3);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      final creds = (jsonDecode(File('test/fixtures/v2/credentials.json').readAsStringSync()) as List)
+          .map((c) => {...Map<String, dynamic>.from(c as Map), 'studentUserId': 'u1'})
+          .toList();
+      final student = {'id': 'u1', 'name': 'Nur Aisyah', 'did': 'did:trusttrace:subject:${'a' * 32}', 'studentId': 'A21EC0001'};
+      final client = MockClient((req) async => json(200, {'ok': true, 'code': 'k7m2p9qx', 'path': '/v/k7m2p9qx', 'expiresAt': '2026-12-30T00:00:00.000Z'}));
+      await http.runWithClient(() async {
+        await tester.pumpWidget(MaterialApp(theme: TrustTraceTheme.lightTheme, home: Scaffold(body: ShareQrSheet(student: student, credentials: creds))));
+        await tester.pump();
+        await tester.tap(find.text('Offline QR'));
+        await tester.pump();
+      }, () => client);
+      expect(find.textContaining('Contains 2 signed credentials'), findsOneWidget);
+      final qr = buildOfflineQr(creds, 'https://x.example');
+      final payload = utf8.decode(base64Url.decode(base64Url.normalize(qr.url.split('#tt2=').last)));
+      for (final secret in ['Nur Aisyah', 'A21EC0001', student['did']!]) {
+        expect(payload.contains(secret), isFalse, reason: '$secret must not be in the QR');
+      }
       expect(tester.takeException(), isNull);
     });
   });

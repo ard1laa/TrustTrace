@@ -47,3 +47,58 @@ export function resolveShareCode(state, code) {
   const credential = state.credentials.find((c) => (c.shareCode || shareCodeFor(c.id)) === code);
   return credential ? { kind: 'credential', credential } : null;
 }
+
+// ---------------------------------------------------------------------------
+// Expiring share links (Stage 1A).
+//
+// New QR codes carry a random code that is stored on the server with an
+// expiry (30 days) and can be withdrawn. The URL shape is unchanged
+// (/v/<code>), so existing scanners keep working. Codes derived from record ids
+// (above) are "legacy" links: they are no longer accepted (the API answers
+// 410 LEGACY_LINK_UNSUPPORTED) and new random codes never collide with them.
+// ---------------------------------------------------------------------------
+export const SHARE_LINK_TTL_DAYS = Math.max(1, Number(process.env.SHARE_LINK_TTL_DAYS || 30));
+const DAY_MS = 24 * 60 * 60 * 1000;
+// A link is reused while it still has at least this long to run, so opening the
+// QR screen repeatedly doesn't create a new link every time.
+const REUSE_MIN_REMAINING_MS = 14 * DAY_MS;
+const PRUNE_AFTER_MS = 90 * DAY_MS;
+
+function randomCode() {
+  const bytes = crypto.randomBytes(CODE_LENGTH);
+  let code = '';
+  for (let i = 0; i < CODE_LENGTH; i++) code += ALPHABET[bytes[i] % ALPHABET.length];
+  return code;
+}
+
+function isLegacyCode(state, code) {
+  return state.users.some((u) => (u.shareCode || shareCodeFor(u.id)) === code) || state.credentials.some((c) => (c.shareCode || shareCodeFor(c.id)) === code);
+}
+
+export function findShareLink(state, code) {
+  return code ? (state.shareLinks || []).find((l) => l.code === code) || null : null;
+}
+
+export function createShareLink(state, { ownerId, kind, targetId, now = Date.now() }) {
+  state.shareLinks ||= [];
+  // Drop links that expired or were withdrawn long ago.
+  state.shareLinks = state.shareLinks.filter((l) => now - Date.parse(l.revokedAt || l.expiresAt) < PRUNE_AFTER_MS);
+  const reusable = state.shareLinks.find(
+    (l) => l.ownerId === ownerId && l.kind === kind && l.targetId === targetId && !l.revokedAt && Date.parse(l.expiresAt) - now > REUSE_MIN_REMAINING_MS
+  );
+  if (reusable) return reusable;
+  let code;
+  do code = randomCode();
+  while (findShareLink(state, code) || isLegacyCode(state, code));
+  const link = {
+    code,
+    ownerId,
+    kind,
+    targetId,
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + SHARE_LINK_TTL_DAYS * DAY_MS).toISOString(),
+    revokedAt: null
+  };
+  state.shareLinks.push(link);
+  return link;
+}

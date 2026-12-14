@@ -441,7 +441,25 @@ function analyzePdf(buffer) {
   if (freeTextAnnots) {
     signals.push(signal('pdfOverlay', editor || incremental ? 'strong' : 'moderate', 'Text box overlaid on the PDF', `${freeTextAnnots} free-text annotation(s) sit on top of the page — a common way to cover and retype a name.`, freeTextAnnots));
   }
-  return { applicable: true, signals, metrics: { revisions: eofCount, producers: [...new Set(producers)].slice(0, 4), daysBetweenCreateAndModify: Math.round(daysApart) } };
+
+  // Embedded digital signatures. Each covers the bytes listed in /ByteRange
+  // [start1 length1 start2 length2]; anything after start2+length2 was added
+  // after signing (sometimes legitimately: a later annotation or a second
+  // signature). TrustTrace checks the coverage only — it does not validate the
+  // signer's certificate chain, so a signature is never reported as "valid".
+  const ranges = [...raw.matchAll(/\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]/g)].map((m) => m.slice(1, 5).map(Number));
+  const signature = { present: ranges.length > 0, count: ranges.length, coversWholeFile: null, cryptographicallyVerified: false };
+  if (ranges.length) {
+    const malformed = ranges.some(([a, b, c, d]) => a !== 0 || c < b || c + d > buffer.length);
+    const signedEnd = Math.max(...ranges.map(([, , c, d]) => c + d));
+    signature.coversWholeFile = !malformed && signedEnd >= buffer.length - 2; // allow a trailing newline
+    if (malformed) {
+      signals.push(signal('pdfSignatureRange', 'moderate', 'Digital signature range is malformed', 'The digital signature points at bytes that do not fit this file, so it cannot be relied on.', ranges.length));
+    } else if (!signature.coversWholeFile) {
+      signals.push(signal('pdfAfterSigning', 'moderate', 'Content added after signing', `The PDF is digitally signed, but ${buffer.length - signedEnd} bytes were added after the signed part. That can be a later annotation — or a change made after signing.`, buffer.length - signedEnd));
+    }
+  }
+  return { applicable: true, signals, metrics: { revisions: eofCount, producers: [...new Set(producers)].slice(0, 4), daysBetweenCreateAndModify: Math.round(daysApart), signature } };
 }
 
 // ---------------------------------------------------------------------------
@@ -461,7 +479,9 @@ export async function analyzeTampering({ buffer, mimeType, layout, nameLine, tar
   const strong = result.signals.filter((s) => s.severity === 'strong').length;
   const moderate = result.signals.filter((s) => s.severity === 'moderate').length;
   const weak = result.signals.filter((s) => s.severity === 'weak').length;
-  // Strong evidence rejects; anything moderate goes to a registrar.
+  // "tampered" = strong signs of editing, "suspicious" = possible editing.
+  // These are image/structure measurements: they can't prove a forgery, so
+  // the scanner sends both to a registrar instead of rejecting (Stage 3).
   const verdict = strong || moderate >= 3 ? 'tampered' : moderate ? 'suspicious' : 'clean';
   return { ...result, verdict, counts: { strong, moderate, weak } };
 }

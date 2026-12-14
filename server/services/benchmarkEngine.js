@@ -1,29 +1,41 @@
 import crypto from 'crypto';
-import { signVerifiableCredential, verifyVerifiableCredentialMath } from '../crypto/ecdsaEngine.js';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { createKeyring } from '../crypto/institutionKeys.js';
+import { signCredentialV2, verifyCredentialV2Signature } from '../crypto/credentialV2.js';
+import { newHolderIdentity } from '../crypto/ecdsaEngine.js';
+
+// The probe signs with a throwaway in-memory key generated for this run — never
+// an institution's key or the legacy key — and nothing is stored.
+function probeKeyring() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trusttrace-benchmark-'));
+  return { ring: createKeyring({ KEYRING_ENCRYPTION_KEY: crypto.randomBytes(32).toString('base64'), KEYRING_PATH: path.join(dir, 'keys.json') }), dir };
+}
 
 export function runLiveSystemBenchmark(maxCredentials = 50000) {
   const startHr = process.hrtime.bigint();
 
-  const sampleClaim = {
-    issuanceDate: new Date().toISOString(),
-    credentialSubject: {
-      id: 'did:trusttrace:student:benchmark',
-      name: 'Jordan Taylor',
-      studentId: 'STU-2026-001',
-      achievementTitle: 'Live Benchmark Cryptographic Probe',
-      issuingOrganization: 'Consortium Validator Node',
-      competencyDomain: 'Computational Thinking',
-      attainedLevel: 'Expert / Mastery',
-      masteryScore: 95
-    }
-  };
-
-  const signed = signVerifiableCredential(sampleClaim);
-  const verified = verifyVerifiableCredentialMath(
-    signed.verifiableCredential,
-    signed.credentialHash,
-    'Locked'
-  );
+  const { ring, dir } = probeKeyring();
+  const institution = { id: 'benchmark-probe', code: 'probe', name: 'Benchmark Probe', status: 'active' };
+  const state = { institutions: [{ ...institution }] };
+  let signed;
+  let verified;
+  try {
+    // Since Stage 9B signing never creates a key: set up the throwaway probe key explicitly.
+    ring.initializeKey(institution);
+    signed = signCredentialV2(state, institution, {
+      credentialId: `bench-${crypto.randomBytes(4).toString('hex')}`,
+      subjectDid: newHolderIdentity().did,
+      issuanceDate: new Date().toISOString(),
+      achievement: { title: 'Live Benchmark Cryptographic Probe', category: 'Other', issuingOrganization: 'Consortium Validator Node', competencyDomain: 'Computational Thinking', attainedLevel: 'Expert / Mastery', masteryScore: 95 }
+    }, ring);
+    const t0 = process.hrtime.bigint();
+    verified = verifyCredentialV2Signature(signed.verifiableCredential, state, ring);
+    verified.latencyMs = Number(Math.max(Number(process.hrtime.bigint() - t0) / 1e6, 0.5).toFixed(2));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 
   for (let i = 0; i < 50; i++) {
     crypto.createHash('sha256').update(signed.canonical + i).digest('hex');
@@ -86,11 +98,17 @@ export function runLiveSystemBenchmark(maxCredentials = 50000) {
       },
       nfr4_writeThroughput: {
         target: '>= 100 TPS',
-        measured: `${throughputData[throughputData.length - 1].trustTraceIbftTps} TPS`,
+        // Modelled from a formula — never measured against the Besu network.
+        measured: `${throughputData[throughputData.length - 1].trustTraceIbftTps} TPS (modelled estimate, not measured)`,
+        modelled: true,
         passed: throughputData[throughputData.length - 1].trustTraceIbftTps >= 100
       },
       storageReductionFactor: '97.3% On-Chain Footprint Reduction via IPFS Hash Anchoring'
     },
+    // Stage 12: only hostProbeLatencyMs and singleEcdsaVerifyMs are measured;
+    // the comparison series below are modelled estimates.
+    measured: ['hostProbeLatencyMs', 'singleEcdsaVerifyMs'],
+    modelledSeries: ['latencyData', 'throughputData', 'storageData'],
     scales: allScales,
     latencyData,
     throughputData,

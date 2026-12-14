@@ -14,7 +14,8 @@ const TABS = [
 
 const TAB_ALIASES = { edit: 'profile', accounts: 'security' };
 
-const PROFILE_KEYS = ['name', 'headline', 'bio', 'location', 'university', 'fieldOfStudy', 'program', 'companyName', 'jobTitle', 'companyWebsite', 'departmentRole', 'avatarUrl'];
+// Institutions come from the registry (institutionId), not free text.
+const PROFILE_KEYS = ['name', 'headline', 'bio', 'location', 'institutionId', 'fieldOfStudy', 'program', 'companyName', 'jobTitle', 'companyWebsite', 'departmentRole', 'avatarUrl'];
 const profileFromUser = (u) => Object.fromEntries(PROFILE_KEYS.map((k) => [k, u?.[k] || '']));
 
 // Downscales to a square JPEG so avatars stay small in the database and on mobile.
@@ -83,8 +84,18 @@ export default function ProfileSettingsModal({ isOpen, onClose, initialTab = 'pr
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [profile, setProfile] = useState(() => profileFromUser(currentUser));
+  const [institutions, setInstitutions] = useState([]);
+  useEffect(() => {
+    if (!isOpen || currentUser?.role !== 'student') return;
+    apiJson('/api/institutions')
+      .then((d) => setInstitutions(d.institutions || []))
+      .catch(() => setInstitutions([]));
+  }, [isOpen, currentUser?.role]);
   const [account, setAccount] = useState({ email: '', currentPassword: '', newPassword: '', confirmPassword: '' });
-  const [recoveryInput, setRecoveryInput] = useState('');
+  // Sensitive changes need re-authentication: the current password, or (for
+  // accounts that sign in only with Google) a fresh Google sign-in.
+  const [googleProof, setGoogleProof] = useState('');
+  const [methodPassword, setMethodPassword] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState('');
   const avatarInput = useRef(null);
 
@@ -106,11 +117,13 @@ export default function ProfileSettingsModal({ isOpen, onClose, initialTab = 'pr
     if (formUserId) {
       setProfile(profileFromUser(currentUser));
       setAccount({ email: currentUser.email || '', currentPassword: '', newPassword: '', confirmPassword: '' });
+      setGoogleProof('');
+      setMethodPassword('');
       setDeleteConfirm('');
     }
   }
 
-  // Google / Apple linking needs the providers the server has configured.
+  // Google linking needs the providers the server has configured.
   // All hooks must run before the early return below: a hook that only runs
   // while the modal is open makes React throw (#310) and blanks the whole app.
   const [providers, setProviders] = useState(null);
@@ -139,14 +152,18 @@ export default function ProfileSettingsModal({ isOpen, onClose, initialTab = 'pr
 
   const linkProvider = (provider, idToken) =>
     run(`link-${provider}`, async () => {
-      const data = await apiJson(`/api/auth/link/${provider}`, { method: 'POST', body: { idToken } });
+      if (!methodPassword) throw new Error('Enter your current password to link Google.');
+      const data = await apiJson(`/api/auth/link/${provider}`, { method: 'POST', body: { idToken, currentPassword: methodPassword } });
+      setMethodPassword('');
       onUserUpdated?.(data.user);
       onNotify?.(data.message);
     });
 
   const unlinkProvider = (provider) =>
     run(`unlink-${provider}`, async () => {
-      const data = await apiJson(`/api/auth/link/${provider}`, { method: 'DELETE' });
+      if (hasPassword && !methodPassword) throw new Error('Enter your current password to unlink Google.');
+      const data = await apiJson(`/api/auth/link/${provider}`, { method: 'DELETE', body: hasPassword ? { currentPassword: methodPassword } : {} });
+      setMethodPassword('');
       onUserUpdated?.(data.user);
       onNotify?.(data.message);
     });
@@ -179,38 +196,42 @@ export default function ProfileSettingsModal({ isOpen, onClose, initialTab = 'pr
       onUserUpdated?.(data.user);
     });
 
+  // Requests the change; the new address only becomes the sign-in email once
+  // its emailed confirmation link is opened.
   const saveEmail = (e) =>
     run('email', async () => {
       e.preventDefault();
-      const data = await apiJson(`/api/auth/profile/${currentUser.id}`, {
-        method: 'PUT',
-        body: { email: account.email, currentPassword: account.currentPassword }
+      if (!hasPassword && !googleProof) throw new Error('Confirm it is you with Google first (above).');
+      const data = await apiJson('/api/auth/email-change', {
+        method: 'POST',
+        body: hasPassword ? { email: account.email, currentPassword: account.currentPassword } : { email: account.email, idToken: googleProof }
       });
       onUserUpdated?.(data.user);
-      setAccount((a) => ({ ...a, currentPassword: '' }));
-      onNotify?.('Email updated.');
+      setAccount((a) => ({ ...a, email: currentUser.email || '', currentPassword: '' }));
+      onNotify?.(data.message);
+    });
+
+  const cancelEmailChange = () =>
+    run('email-cancel', async () => {
+      const data = await apiJson('/api/auth/email-change', { method: 'DELETE' });
+      onUserUpdated?.(data.user);
+      onNotify?.(data.message);
     });
 
   const savePassword = (e) =>
     run('password', async () => {
       e.preventDefault();
       if (account.newPassword !== account.confirmPassword) throw new Error('New passwords do not match.');
+      if (!hasPassword && !googleProof) throw new Error('Confirm it is you with Google first (above).');
       const data = await apiJson('/api/auth/password', {
         method: 'PUT',
-        body: { currentPassword: account.currentPassword, newPassword: account.newPassword }
+        body: hasPassword
+          ? { currentPassword: account.currentPassword, newPassword: account.newPassword }
+          : { newPassword: account.newPassword, idToken: googleProof }
       });
       setAccount((a) => ({ ...a, currentPassword: '', newPassword: '', confirmPassword: '' }));
       onUserUpdated?.({ ...currentUser, hasPassword: true });
       onNotify?.(data.message);
-    });
-
-  const recoverWallet = (e) =>
-    run('recover', async () => {
-      e.preventDefault();
-      const data = await apiJson('/api/wallet/recover', { method: 'POST', body: { recoveryInput } });
-      onUserUpdated?.(data.user, data.token);
-      onNotify?.(data.message);
-      onClose();
     });
 
   const exportKeystore = () => {
@@ -220,9 +241,7 @@ export default function ProfileSettingsModal({ isOpen, onClose, initialTab = 'pr
       holderName: currentUser.name,
       did: currentUser.did,
       walletAddress: currentUser.walletAddress,
-      publicKeyHex: currentUser.publicKeyHex,
-      privateKeyHex: currentUser.privateKeyHex,
-      mnemonicSeedPhrase: currentUser.seedPhrase
+      publicKeyHex: currentUser.publicKeyHex
     };
     const url = URL.createObjectURL(new Blob([JSON.stringify(keystore, null, 2)], { type: 'application/json' }));
     const a = document.createElement('a');
@@ -344,7 +363,23 @@ export default function ProfileSettingsModal({ isOpen, onClose, initialTab = 'pr
                     </div>
                     <label className="block">
                       <Label>University</Label>
-                      <input value={profile.university} onChange={setP('university')} className="linkedin-input" />
+                      <select value={profile.institutionId} onChange={setP('institutionId')} className="linkedin-input">
+                        {!profile.institutionId && <option value="">{currentUser.university || 'Choose your institution'}</option>}
+                        {['IPTA', 'IPTS'].map((cat) => (
+                          <optgroup key={cat} label={cat}>
+                            {institutions
+                              .filter((i) => i.category === cat)
+                              .map((i) => (
+                                <option key={i.id} value={i.id}>
+                                  {i.name}
+                                </option>
+                              ))}
+                          </optgroup>
+                        ))}
+                        {profile.institutionId && !institutions.some((i) => i.id === profile.institutionId) && (
+                          <option value={profile.institutionId}>{currentUser.institutionName || currentUser.university}</option>
+                        )}
+                      </select>
                     </label>
                     <label className="block">
                       <Label>Program (optional)</Label>
@@ -370,7 +405,7 @@ export default function ProfileSettingsModal({ isOpen, onClose, initialTab = 'pr
                   <>
                     <label className="block">
                       <Label>Institution</Label>
-                      <input value={profile.university} onChange={setP('university')} className="linkedin-input" />
+                      <input value={currentUser.institutionName || currentUser.university || ''} readOnly disabled title="Assigned when your registrar account is approved" className="linkedin-input" />
                     </label>
                     <label className="block">
                       <Label>Department</Label>
@@ -434,9 +469,36 @@ export default function ProfileSettingsModal({ isOpen, onClose, initialTab = 'pr
 
           {tab === 'security' && (
             <div className="space-y-6">
+              {!hasPassword && (currentUser.linkedProviders || []).includes('google') && (
+                <div className="space-y-2.5">
+                  <p className="text-xs text-[#666666] dark:text-[#8B949E]">
+                    {googleProof ? 'Confirmed with Google. You can now change your email or set a password.' : 'Confirm it’s you with Google before changing your email or setting a password.'}
+                  </p>
+                  {!googleProof && (
+                    <SocialAuthButtons
+                      providers={providers}
+                      isDark={document.documentElement.classList.contains('dark')}
+                      disabled={busy !== ''}
+                      onToken={(_provider, idToken) => setGoogleProof(idToken)}
+                      onError={setError}
+                      dividerLabel=""
+                    />
+                  )}
+                </div>
+              )}
               <form onSubmit={saveEmail} className="space-y-3">
                 <h3 className="font-bold text-sm">Email address</h3>
                 <input type="email" required value={account.email} onChange={setA('email')} className="linkedin-input" />
+                {currentUser.pendingEmail && (
+                  <p className="text-xs text-[#666666] dark:text-[#8B949E] flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span>
+                      Waiting for confirmation of <span className="font-semibold">{currentUser.pendingEmail}</span>. Open the link we emailed to it — until then you keep signing in with {currentUser.email}.
+                    </span>
+                    <button type="button" disabled={busy === 'email-cancel'} onClick={cancelEmailChange} className="text-[#0A66C2] dark:text-[#58A6FF] font-semibold hover:underline">
+                      Cancel change
+                    </button>
+                  </p>
+                )}
                 {hasPassword && account.email.trim().toLowerCase() !== currentUser.email && (
                   <input
                     type="password"
@@ -457,7 +519,7 @@ export default function ProfileSettingsModal({ isOpen, onClose, initialTab = 'pr
               <form onSubmit={savePassword} className="space-y-3 pt-5 border-t border-[#E0DFDC] dark:border-[#30363D]">
                 <h3 className="font-bold text-sm">{hasPassword ? 'Change password' : 'Set a password'}</h3>
                 {!hasPassword && (
-                  <p className="text-xs text-[#666666] dark:text-[#8B949E]">You signed up with Google or Apple. Add a password to also sign in with your email.</p>
+                  <p className="text-xs text-[#666666] dark:text-[#8B949E]">You signed up with Google. Add a password to also sign in with your email.</p>
                 )}
                 {hasPassword && (
                   <input type="password" required placeholder="Current password" autoComplete="current-password" value={account.currentPassword} onChange={setA('currentPassword')} className="linkedin-input" />
@@ -491,6 +553,16 @@ export default function ProfileSettingsModal({ isOpen, onClose, initialTab = 'pr
                     </li>
                   ))}
                 </ul>
+                {hasPassword && ((currentUser.linkedProviders || []).includes('google') || providers?.google?.enabled) && (
+                  <input
+                    type="password"
+                    placeholder="Current password to link or unlink Google"
+                    autoComplete="current-password"
+                    value={methodPassword}
+                    onChange={(e) => setMethodPassword(e.target.value)}
+                    className="linkedin-input"
+                  />
+                )}
                 <SocialAuthButtons
                   providers={providers}
                   isDark={document.documentElement.classList.contains('dark')}
@@ -519,18 +591,7 @@ export default function ProfileSettingsModal({ isOpen, onClose, initialTab = 'pr
                 </div>
                 <CopyRow label="Decentralized identifier (DID)" value={currentUser.did} />
                 <CopyRow label="Soulbound wallet address" value={currentUser.walletAddress} />
-                {currentUser.seedPhrase && <CopyRow label="Recovery phrase — keep this private" value={currentUser.seedPhrase} tone="secret" />}
               </div>
-
-              <form onSubmit={recoverWallet} className="space-y-2.5 pt-5 border-t border-[#E0DFDC] dark:border-[#30363D]">
-                <h3 className="font-bold text-sm">Restore a wallet</h3>
-                <p className="text-xs text-[#666666] dark:text-[#8B949E]">Enter a 12-word recovery phrase or private key to sign in to that wallet.</p>
-                <input required placeholder="twelve word recovery phrase…" value={recoveryInput} onChange={(e) => setRecoveryInput(e.target.value)} className="linkedin-input font-mono text-xs" />
-                <button type="submit" disabled={busy === 'recover'} className="linkedin-btn-primary text-xs">
-                  {busy === 'recover' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
-                  Restore wallet
-                </button>
-              </form>
             </div>
           )}
 

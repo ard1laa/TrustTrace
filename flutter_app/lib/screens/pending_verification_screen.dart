@@ -5,7 +5,8 @@ import '../theme/trusttrace_theme.dart';
 import '../widgets/common.dart';
 import 'document_camera_screen.dart';
 
-/// Shown to recruiter and university accounts until a registrar approves them.
+/// Shown to recruiter and university accounts until they are approved: recruiters
+/// by the TrustTrace Platform Operator, registrars by their institution.
 /// The app refreshes on every server change, so approval swaps this screen out live.
 class PendingVerificationScreen extends StatefulWidget {
   final Map<String, dynamic> user;
@@ -106,8 +107,8 @@ class _PendingVerificationScreenState extends State<PendingVerificationScreen> {
                 const SizedBox(height: 6),
                 Text(
                   rejected
-                      ? 'A registrar could not confirm your role. Upload a clearer document to try again.'
-                      : 'Hi $_firstName — a registrar is confirming your ${u['role'] == 'admin' ? 'university staff' : 'recruiter'} account. This screen updates the moment you’re approved.',
+                      ? '${u['role'] == 'recruiter' ? 'The Platform Operator' : 'A registrar'} could not confirm your role. Upload a clearer document to try again.'
+                      : 'Hi $_firstName — ${u['role'] == 'recruiter' ? 'the TrustTrace Platform Operator' : 'a registrar'} is confirming your ${u['role'] == 'admin' ? 'university staff' : 'recruiter'} account. This screen updates the moment you’re approved.',
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 13.5, color: hint, height: 1.4),
                 ),
@@ -122,7 +123,7 @@ class _PendingVerificationScreenState extends State<PendingVerificationScreen> {
                 const SizedBox(height: 20),
                 _row(context, Icons.mail_outline, 'Email', '${v['emailDomain']} · ${institutional ? (u['role'] == 'admin' ? 'university domain' : 'company domain') : 'personal address'}', institutional),
                 _row(context, Icons.badge_outlined, 'Proof document', proof == null ? 'Not uploaded' : '${proof['fileName']} · ${proof['sizeKB']} KB', proof != null),
-                _row(context, Icons.schedule_rounded, 'Registrar review',
+                _row(context, Icons.schedule_rounded, u['role'] == 'recruiter' ? 'Platform Operator review' : 'Registrar review',
                     rejected ? 'Declined' : 'Submitted ${submitted == null ? '' : MaterialLocalizations.of(context).formatMediumDate(submitted.toLocal())}', false),
                 if (rejected || proof == null) ...[
                   const SizedBox(height: 8),

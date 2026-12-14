@@ -1,9 +1,8 @@
 import 'dart:io' show Platform;
 import 'package:flutter/services.dart';
 import 'package:google_sign_in/google_sign_in.dart';
-import 'package:sign_in_with_apple/sign_in_with_apple.dart';
 
-/// Result of asking Google/Apple for an identity token.
+/// Result of asking Google for an identity token.
 /// [token] null and [error] null means the user cancelled.
 class SocialToken {
   final String provider;
@@ -13,7 +12,7 @@ class SocialToken {
   const SocialToken(this.provider, {this.token, this.name = '', this.error});
 }
 
-/// Gets a verified identity token from Google or Apple. The server checks the
+/// Gets a verified identity token from Google. The server checks the
 /// token's signature, issuer, audience and expiry before trusting it.
 class SocialAuth {
   static const _channel = MethodChannel('trusttrace/file_picker');
@@ -61,21 +60,4 @@ class SocialAuth {
     }
   }
 
-  static Future<SocialToken> apple() async {
-    try {
-      final cred = await SignInWithApple.getAppleIDCredential(scopes: [AppleIDAuthorizationScopes.email, AppleIDAuthorizationScopes.fullName]);
-      final name = [cred.givenName, cred.familyName].whereType<String>().join(' ');
-      return SocialToken('apple', token: cred.identityToken, name: name);
-    } on SignInWithAppleAuthorizationException catch (e) {
-      if (e.code == AuthorizationErrorCode.canceled) return const SocialToken('apple');
-      return SocialToken('apple',
-          error: e.code == AuthorizationErrorCode.unknown
-              ? 'Sign in with Apple isn\'t enabled for this app build. Add the "Sign in with Apple" capability in Xcode (needs a paid Apple Developer account) — see docs/SOCIAL_SIGN_IN.md.'
-              : 'Apple sign-in failed. Please try again.');
-    } on SignInWithAppleNotSupportedException {
-      return const SocialToken('apple', error: 'Sign in with Apple needs iOS 13 or later.');
-    } catch (_) {
-      return const SocialToken('apple', error: 'Apple sign-in failed. Please try again.');
-    }
-  }
 }

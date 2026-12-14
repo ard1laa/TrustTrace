@@ -3,10 +3,12 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import crypto from 'crypto';
 import mongoose from 'mongoose';
-import { ISSUER_DID, getIssuerDIDDocument, generateStudentWalletIdentity } from '../crypto/ecdsaEngine.js';
+import { getIssuerDIDDocument, SUBJECT_DID_PREFIX } from '../crypto/ecdsaEngine.js';
 import { hashPassword } from '../services/auth.js';
 import { publishChange } from '../services/events.js';
 import { shareCodeFor } from '../services/shareLinks.js';
+import { freezeAuditLog } from '../services/audit.js';
+import { ensureInstitutionRegistry } from '../services/institutions.js';
 
 // TRUSTTRACE_DATA_DIR lets tests run against a throwaway store.
 const DATA_DIR = process.env.TRUSTTRACE_DATA_DIR
@@ -15,7 +17,43 @@ const DATA_DIR = process.env.TRUSTTRACE_DATA_DIR
 const JSON_DB_PATH = path.join(DATA_DIR, 'trusttrace_db.json');
 const LEGACY_JSON_DB_PATH = path.join(DATA_DIR, 'trusttrace-db.json');
 const MAX_TX_LOGS = 500;
+
+// Local-only mode (Stage 9C, isolated demo): TRUSTTRACE_LOCAL_ONLY=true means
+// "never use MongoDB". It needs an explicit TRUSTTRACE_DATA_DIR, refuses
+// production, and refuses to start if any MONGODB_URI reached the process
+// (from the shell, a .env file or anywhere else) instead of quietly ignoring
+// it. The URI is never printed.
+export const localOnlyMode = (env = process.env) => String(env.TRUSTTRACE_LOCAL_ONLY || '').trim().toLowerCase() === 'true';
+export function localOnlyProblems(env = process.env) {
+  if (!localOnlyMode(env)) return [];
+  const problems = [];
+  if ((env.MONGODB_URI || '').trim()) problems.push('TRUSTTRACE_LOCAL_ONLY=true but a MONGODB_URI is set (value not shown). Refusing to start: local-only mode never connects to MongoDB.');
+  if (env.NODE_ENV === 'production') problems.push('TRUSTTRACE_LOCAL_ONLY=true cannot be used with NODE_ENV=production.');
+  if (!(env.TRUSTTRACE_DATA_DIR || '').trim()) problems.push('TRUSTTRACE_LOCAL_ONLY=true needs an explicit TRUSTTRACE_DATA_DIR (a separate demo data folder).');
+  return problems;
+}
+
+/** Where this process's database lives (no secrets): for isolation checks. */
+export function databaseConfig(env = process.env) {
+  return {
+    dataDir: DATA_DIR,
+    jsonPath: JSON_DB_PATH,
+    localOnly: localOnlyMode(env),
+    mongoConfigured: Boolean((env.MONGODB_URI || '').trim()),
+    adapter: localOnlyMode(env) || !(env.MONGODB_URI || '').trim() ? 'json-local' : 'mongodb',
+    problems: localOnlyProblems(env)
+  };
+}
 const DEMO_ACCOUNT_IDS = new Set(['demo-recruiter-global', 'demo-admin-registrar']);
+const isProduction = () => process.env.NODE_ENV === 'production';
+
+// Wallet identifiers only (Stage 5): a pseudonymous DID and address derived
+// from the demo account's internal id — no email, student ID or name, and no
+// private key or recovery phrase.
+function walletIdentifiers(id) {
+  const h = crypto.createHash('sha256').update(`trusttrace-demo-identity:${id}`).digest('hex');
+  return { did: `${SUBJECT_DID_PREFIX}${h.slice(0, 32)}`, walletAddress: `0x${h.slice(24, 64)}` };
+}
 
 // Documents keep their app-level string `id`; Mongo's _id stays internal.
 // `strict: false` lets VC payloads and forensic reports round-trip untouched.
@@ -27,7 +65,8 @@ const UserSchema = new mongoose.Schema(
     name: String,
     email: { type: String, unique: true, sparse: true, lowercase: true, trim: true },
     passwordHash: String,
-    role: { type: String, enum: ['student', 'recruiter', 'admin'], default: 'student', index: true },
+    role: { type: String, enum: ['student', 'recruiter', 'admin', 'operator'], default: 'student', index: true },
+    institutionId: { type: String, index: true },
     accountStatus: { type: String, enum: ['verified', 'pending_verification', 'rejected'], default: 'verified', index: true },
     isDemo: Boolean,
     verificationProof: mongoose.Schema.Types.Mixed,
@@ -52,8 +91,8 @@ const UserSchema = new mongoose.Schema(
     departmentRole: String,
     did: { type: String, index: true },
     walletAddress: String,
-    privateKeyHex: String,
-    seedPhrase: String,
+    // Older records may still hold privateKeyHex / seedPhrase / publicKeyHex
+    // (kept by strict:false); scripts/migrate-stage5.mjs removes the secrets.
     publicKeyHex: String,
     createdAt: String
   },
@@ -83,6 +122,7 @@ const CredentialSchema = new mongoose.Schema(
     ipfsCid: String,
     txHash: String,
     blockNumber: Number,
+    institutionId: { type: String, index: true },
     verifiableCredential: mongoose.Schema.Types.Mixed,
     aiForensics: mongoose.Schema.Types.Mixed,
     revocationReason: String,
@@ -107,6 +147,51 @@ const TxLogSchema = new mongoose.Schema(
   schemaOptions
 );
 
+// Email sign-ups waiting for their confirmation link (Stage 1 closure). Kept
+// out of the users collection so an unconfirmed address is never an account.
+// One document per sign-up: a staff sign-up may carry an ID document.
+const PendingRegistrationSchema = new mongoose.Schema(
+  {
+    id: { type: String, unique: true, index: true, required: true },
+    email: { type: String, index: true, lowercase: true, trim: true },
+    tokenHash: { type: String, index: true },
+    expiresAt: String,
+    createdAt: String
+  },
+  schemaOptions
+);
+
+// IPFS publication records (Stage 6): metadata only — the CID, content hash,
+// type, size, purpose and provider of an approved public asset. Never the
+// content itself, and never deleted by the app (unpinning is not deletion).
+const IpfsAssetSchema = new mongoose.Schema(
+  {
+    id: { type: String, unique: true, index: true, required: true },
+    cid: { type: String, index: true },
+    contentHash: String,
+    category: { type: String, index: true },
+    assetKey: { type: String, index: true },
+    version: Number,
+    createdAt: String
+  },
+  schemaOptions
+);
+
+// Append-only, hash-chained audit log (Stage 2). The writer below only ever
+// inserts new entries; it never replaces or deletes one.
+const AuditEventSchema = new mongoose.Schema(
+  {
+    id: { type: String, unique: true, index: true, required: true },
+    seq: { type: Number, unique: true, index: true },
+    at: String,
+    action: { type: String, index: true },
+    institutionId: { type: String, index: true },
+    hash: String,
+    prevHash: String
+  },
+  schemaOptions
+);
+
 // Singleton document for ledger counters, registries and recruiter shortlists.
 const SystemStateSchema = new mongoose.Schema(
   {
@@ -114,7 +199,10 @@ const SystemStateSchema = new mongoose.Schema(
     meta: mongoose.Schema.Types.Mixed,
     didRegistry: mongoose.Schema.Types.Mixed,
     logoRegistry: mongoose.Schema.Types.Mixed,
-    recruiterShortlists: mongoose.Schema.Types.Mixed
+    recruiterShortlists: mongoose.Schema.Types.Mixed,
+    institutions: mongoose.Schema.Types.Mixed,
+    institutionRequests: mongoose.Schema.Types.Mixed,
+    shareLinks: mongoose.Schema.Types.Mixed
   },
   schemaOptions
 );
@@ -170,7 +258,7 @@ function createInitialState() {
     headline: 'Talent Acquisition at Global Tech Corp',
     bio: 'Verifies candidate credentials for Global Tech Corp.',
     location: 'Remote',
-    ...generateStudentWalletIdentity('recruiter@company.com', 'CORP-2026-8841'),
+    ...walletIdentifiers('demo-recruiter-global'),
     createdAt: '2026-10-01T08:00:00Z'
   };
 
@@ -190,9 +278,7 @@ function createInitialState() {
     headline: 'Credential Issuer · Office of the Registrar',
     bio: 'Issues and approves co-curricular micro-credentials.',
     location: 'Remote',
-    did: ISSUER_DID,
-    walletAddress: '0x99887766554433221100fedcba98765432100001',
-    publicKeyHex: getIssuerDIDDocument().verificationMethod[0].publicKeyHex,
+    ...walletIdentifiers('demo-admin-registrar'),
     createdAt: '2026-10-01T08:00:00Z'
   };
 
@@ -208,7 +294,13 @@ function createInitialState() {
     didRegistry: [getIssuerDIDDocument()],
     logoRegistry: createDefaultLogoRegistry(),
     recruiterShortlists: {},
+    institutions: [],
+    institutionRequests: [],
+    shareLinks: [],
     users: [demoRecruiter, demoAdmin],
+    pendingRegistrations: [],
+    ipfsAssets: [],
+    auditLog: [],
     credentials: [],
     txLogs: [
       {
@@ -235,7 +327,13 @@ function withDefaults(state) {
   state.didRegistry ||= [getIssuerDIDDocument()];
   state.logoRegistry ||= createDefaultLogoRegistry();
   state.recruiterShortlists ||= {};
+  state.institutions ||= [];
+  state.institutionRequests ||= [];
+  state.shareLinks ||= [];
   state.users ||= [];
+  state.pendingRegistrations ||= [];
+  state.ipfsAssets ||= [];
+  state.auditLog ||= [];
   state.credentials ||= [];
   state.txLogs ||= [];
   for (const user of state.users) {
@@ -248,6 +346,16 @@ function withDefaults(state) {
   }
   for (const cred of state.credentials) cred.shareCode ||= shareCodeFor(cred.id);
   return state;
+}
+
+// Defaults plus the (idempotent, additive) institution migration.
+// Exported for the offline migration script (scripts/migrate-stage2.mjs).
+export function prepareState(state) {
+  const ready = withDefaults(state);
+  const migrated = ensureInstitutionRegistry(ready);
+  // Audit entries are read-only in memory: application code can't edit them.
+  freezeAuditLog(ready);
+  return { state: ready, migrated };
 }
 
 function stripMongoFields(doc) {
@@ -264,7 +372,7 @@ class TrustTraceDatabase {
     this.initialized = false;
     this.initPromise = null;
     this.models = null;
-    this.snapshots = { users: new Map(), credentials: new Map(), txLogs: new Map(), system: '' };
+    this.snapshots = { users: new Map(), pendingRegistrations: new Map(), ipfsAssets: new Map(), credentials: new Map(), txLogs: new Map(), auditSeq: 0, system: '' };
     this.writeChain = Promise.resolve();
     this.lastLoadedAt = 0;
   }
@@ -282,82 +390,156 @@ class TrustTraceDatabase {
   }
 
   async initialize() {
-    const uri = process.env.MONGODB_URI?.trim();
+    const localOnly = localOnlyProblems();
+    if (localOnly.length) {
+      const failure = new Error(localOnly.join(' '));
+      failure.code = 'LOCAL_ONLY_VIOLATION';
+      throw failure;
+    }
+    const uri = localOnlyMode() ? '' : process.env.MONGODB_URI?.trim();
     if (uri) {
       try {
-        await mongoose.connect(uri, { serverSelectionTimeoutMS: 8000 });
+        await mongoose.connect(uri, { serverSelectionTimeoutMS: Number(process.env.MONGODB_TIMEOUT_MS) || 8000 });
         this.models = {
           User: mongoose.models.User || mongoose.model('User', UserSchema),
           Credential: mongoose.models.Credential || mongoose.model('Credential', CredentialSchema),
           TxLog: mongoose.models.TxLog || mongoose.model('TxLog', TxLogSchema),
+          PendingRegistration: mongoose.models.PendingRegistration || mongoose.model('PendingRegistration', PendingRegistrationSchema),
+          IpfsAsset: mongoose.models.IpfsAsset || mongoose.model('IpfsAsset', IpfsAssetSchema),
+          AuditEvent: mongoose.models.AuditEvent || mongoose.model('AuditEvent', AuditEventSchema),
           SystemState: mongoose.models.SystemState || mongoose.model('SystemState', SystemStateSchema)
         };
         this.mode = 'mongodb';
         const hasData = await this.loadFromMongo();
         if (!hasData) {
           // First boot against an empty cluster: migrate the local JSON store if present.
-          this.state = this.readJsonFile() || createInitialState();
+          const local = this.readJsonFile();
+          this.state = prepareState(local || createInitialState()).state;
           await this.flushToMongo();
-          console.log('[db] Seeded MongoDB from', this.readJsonFile() ? 'local JSON store' : 'clean initial state');
+          console.log('[db] Seeded MongoDB from', local ? 'local JSON store' : 'clean initial state');
+        } else if (this.lastLoadMigrated) {
+          await this.flushToMongo();
+          console.log('[db] Added the institution registry fields to MongoDB (additive migration).');
         }
         this.initialized = true;
         return;
       } catch (err) {
-        console.error('[db] MongoDB unavailable, falling back to local JSON store:', err.message);
+        // Production never falls back to a local file: on most hosts it is
+        // wiped on restart, so data would silently disappear.
+        if (isProduction()) {
+          console.error('[db] MongoDB is unavailable; refusing to continue in production:', err.message);
+          this.mode = 'unavailable';
+          this.models = null;
+          await mongoose.disconnect().catch(() => {});
+          const failure = new Error('The database is unavailable.');
+          failure.code = 'DATABASE_UNAVAILABLE';
+          throw failure;
+        }
+        console.error('[db] MongoDB unavailable, falling back to local JSON store (development only):', err.message);
         this.mode = 'json';
         this.models = null;
       }
+    } else if (isProduction()) {
+      const failure = new Error('MONGODB_URI is not set; production does not use the local JSON file.');
+      failure.code = 'DATABASE_UNAVAILABLE';
+      throw failure;
     }
 
-    this.state = this.readJsonFile();
-    if (!this.state) {
-      this.state = createInitialState();
+    const local = this.readJsonFile({ raw: true });
+    if (!local) {
+      this.state = prepareState(createInitialState()).state;
       this.writeJsonFile();
+    } else {
+      const { state, migrated } = prepareState(local);
+      this.state = state;
+      if (migrated) {
+        this.backupJsonFile('before-institution-registry');
+        this.writeJsonFile();
+        console.log('[db] Added the institution registry fields to the local store (additive migration; a backup was written first).');
+      }
     }
     this.initialized = true;
   }
 
+  // Copies the current JSON store aside before a migration rewrites it. Never overwrites a backup.
+  backupJsonFile(label) {
+    try {
+      if (!fs.existsSync(JSON_DB_PATH)) return null;
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const target = path.join(DATA_DIR, `trusttrace_db.backup-${stamp}-${label}.json`);
+      if (fs.existsSync(target)) return null;
+      fs.copyFileSync(JSON_DB_PATH, target, fs.constants.COPYFILE_EXCL);
+      return target;
+    } catch (err) {
+      console.error('[db] Could not back up the JSON store:', err.message);
+      throw err;
+    }
+  }
+
   async loadFromMongo() {
-    const { User, Credential, TxLog, SystemState } = this.models;
-    const [system, users, credentials, txLogs] = await Promise.all([
+    const { User, Credential, TxLog, SystemState, PendingRegistration, AuditEvent, IpfsAsset } = this.models;
+    const [system, users, credentials, txLogs, pendingRegistrations, auditLog, ipfsAssets] = await Promise.all([
       SystemState.findById('system').lean(),
       User.find({}).lean(),
       Credential.find({}).lean(),
-      TxLog.find({}).sort({ blockNumber: -1 }).limit(MAX_TX_LOGS).lean()
+      TxLog.find({}).sort({ blockNumber: -1 }).limit(MAX_TX_LOGS).lean(),
+      PendingRegistration.find({}).lean(),
+      AuditEvent.find({}).sort({ seq: 1 }).lean(),
+      IpfsAsset.find({}).lean()
     ]);
     if (!system && users.length === 0) return false;
 
-    this.state = withDefaults({
+    const { state, migrated } = prepareState({
       meta: system?.meta,
       didRegistry: system?.didRegistry,
       logoRegistry: system?.logoRegistry,
       recruiterShortlists: system?.recruiterShortlists,
+      institutions: system?.institutions,
+      institutionRequests: system?.institutionRequests,
+      shareLinks: system?.shareLinks,
       users: users.map(stripMongoFields).sort(byCreatedDesc),
+      pendingRegistrations: pendingRegistrations.map(stripMongoFields),
+      ipfsAssets: ipfsAssets.map(stripMongoFields),
+      auditLog: auditLog.map(stripMongoFields),
       credentials: credentials.map(stripMongoFields).sort(byCreatedDesc),
       txLogs: txLogs.map(stripMongoFields)
     });
+    this.state = state;
     this.captureSnapshots();
+    // Snapshots were taken after the migration, so mark everything it touched as dirty.
+    if (migrated) {
+      this.snapshots.users = new Map();
+      this.snapshots.pendingRegistrations = new Map();
+      this.snapshots.ipfsAssets = new Map();
+      // (Audit entries were loaded from MongoDB, so they are already stored.)
+      this.snapshots.credentials = new Map();
+      this.snapshots.system = '';
+    }
+    this.lastLoadMigrated = migrated;
     this.lastLoadedAt = Date.now();
     return true;
   }
 
   captureSnapshots() {
-    for (const key of ['users', 'credentials', 'txLogs']) {
+    for (const key of ['users', 'pendingRegistrations', 'ipfsAssets', 'credentials', 'txLogs']) {
       this.snapshots[key] = new Map(this.state[key].map((d) => [d.id, JSON.stringify(d)]));
     }
+    this.snapshots.auditSeq = this.state.auditLog.length ? this.state.auditLog[this.state.auditLog.length - 1].seq : 0;
     this.snapshots.system = JSON.stringify(this.systemDoc());
   }
 
   systemDoc() {
-    const { meta, didRegistry, logoRegistry, recruiterShortlists } = this.state;
-    return { meta, didRegistry, logoRegistry, recruiterShortlists };
+    const { meta, didRegistry, logoRegistry, recruiterShortlists, institutions, institutionRequests, shareLinks } = this.state;
+    return { meta, didRegistry, logoRegistry, recruiterShortlists, institutions, institutionRequests, shareLinks };
   }
 
   // Writes only documents that changed since the last flush.
   async flushToMongo() {
-    const { User, Credential, TxLog, SystemState } = this.models;
+    const { User, Credential, TxLog, SystemState, PendingRegistration, AuditEvent, IpfsAsset } = this.models;
     const collections = [
       ['users', User],
+      ['pendingRegistrations', PendingRegistration],
+      ['ipfsAssets', IpfsAsset],
       ['credentials', Credential],
       ['txLogs', TxLog]
     ];
@@ -371,10 +553,19 @@ class TrustTraceDatabase {
         }
       }
       for (const id of previous.keys()) {
-        if (!current.has(id)) ops.push({ deleteOne: { filter: { id } } });
+        // IPFS records are never deleted from the database.
+        if (!current.has(id) && key !== 'ipfsAssets') ops.push({ deleteOne: { filter: { id } } });
       }
       if (ops.length) await Model.bulkWrite(ops, { ordered: false });
       this.snapshots[key] = current;
+    }
+
+    // Audit log: insert-only. Entries after the last written sequence number are
+    // added; nothing already written is ever replaced or deleted.
+    const fresh = this.state.auditLog.filter((e) => e.seq > (this.snapshots.auditSeq || 0));
+    if (fresh.length) {
+      await AuditEvent.insertMany(fresh.map((e) => JSON.parse(JSON.stringify(e))), { ordered: true });
+      this.snapshots.auditSeq = fresh[fresh.length - 1].seq;
     }
 
     const system = JSON.stringify(this.systemDoc());
@@ -384,12 +575,13 @@ class TrustTraceDatabase {
     }
   }
 
-  readJsonFile() {
+  readJsonFile({ raw = false } = {}) {
     const candidates = [JSON_DB_PATH, LEGACY_JSON_DB_PATH].filter((p) => fs.existsSync(p));
     if (!candidates.length) return null;
     const newest = candidates.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0];
     try {
-      return withDefaults(JSON.parse(fs.readFileSync(newest, 'utf-8')));
+      const parsed = JSON.parse(fs.readFileSync(newest, 'utf-8'));
+      return raw ? parsed : withDefaults(parsed);
     } catch (err) {
       console.error('[db] Could not parse', newest, err.message);
       return null;
@@ -430,7 +622,7 @@ class TrustTraceDatabase {
   }
 
   async resetToInitialState() {
-    this.state = createInitialState();
+    this.state = prepareState(createInitialState()).state;
     await this.save();
   }
 
@@ -447,7 +639,7 @@ class TrustTraceDatabase {
     return {
       adapterMode: this.mode === 'mongodb' ? 'mongodb-atlas' : 'json-local',
       cloudConfigured: Boolean(process.env.MONGODB_URI),
-      geminiVisionConfigured: Boolean(process.env.GEMINI_API_KEY),
+      geminiVisionConfigured: Boolean(process.env.GEMINI_API_KEY) && (process.env.NODE_ENV === 'production' ? process.env.GEMINI_ENABLED === 'true' : process.env.GEMINI_ENABLED !== 'false'),
       totalUsers: this.state?.users?.length || 0,
       totalStudents: (this.state?.users || []).filter((u) => u.role === 'student').length,
       totalCredentials: this.state?.credentials?.length || 0,

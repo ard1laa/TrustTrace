@@ -39,7 +39,7 @@ export default function BrandLogo({ size = 'md', showText = true, customLogoUrl 
               Trust<span className="text-[#0A66C2] dark:text-[#58A6FF]">Trace</span>
             </span>
             <span className="hidden sm:inline-block text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-[#EBF3FB] text-[#0A66C2] dark:bg-[#0A66C2]/20 dark:text-[#58A6FF] border border-[#0A66C2]/20">
-              ERC-5192
+              IBFT Registry
             </span>
           </div>
           <span className="text-[11px] text-[#666666] dark:text-[#8B949E] font-medium mt-0.5">

@@ -4,16 +4,24 @@ import BrandLogo from './BrandLogo.jsx';
 import VerificationResultView from './VerificationResultView.jsx';
 import { verifyScannedText } from '../lib/verification.js';
 
-// Landing page for scanned QR codes and shared links (/verify?did=…#tt1=…).
-// Works signed-out, and offline when the QR carries signed claims.
+// Landing page for scanned QR codes and shared links: Quick scan (/v/<code>)
+// and Offline QR (/verify#tt2=…). Works signed-out; an Offline QR is checked
+// on the device even without a connection (keys cached from an earlier visit).
 export default function PublicVerifyPage({ isDark, customLogoUrl, onBack, backLabel = 'Sign in' }) {
   const [state, setState] = useState({ loading: true });
 
   useEffect(() => {
     let cancelled = false;
-    verifyScannedText(window.location.href).then((result) => !cancelled && setState({ loading: false, result }));
+    const run = () => {
+      setState({ loading: true });
+      verifyScannedText(window.location.href).then((result) => !cancelled && setState({ loading: false, result }));
+    };
+    run();
+    // Another Offline QR opened in this tab changes only the #fragment (no reload): check it too.
+    window.addEventListener('hashchange', run);
     return () => {
       cancelled = true;
+      window.removeEventListener('hashchange', run);
     };
   }, []);
 

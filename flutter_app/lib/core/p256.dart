@@ -127,3 +127,25 @@ bool verifyStoredCredential(Map<String, dynamic> cred, EcPoint? key) {
     publicKey: key,
   ).valid;
 }
+
+/// ECDSA P-256 check of a SHA-256 digest (hex) against r, s (hex) and a public
+/// key — used for Credential v2 (each institution's own key).
+bool verifyDigest(String hashHex, String rHex, String sHex, EcPoint? publicKey) {
+  try {
+    final r = BigInt.parse(rHex.replaceFirst('0x', ''), radix: 16);
+    final s = BigInt.parse(sHex.replaceFirst('0x', ''), radix: 16);
+    if (publicKey == null || r <= BigInt.zero || r >= _n || s <= BigInt.zero || s >= _n) return false;
+    final w = s.modInverse(_n);
+    final z = BigInt.parse(hashHex.replaceFirst('0x', ''), radix: 16) % _n;
+    final point = _add(_mul(z * w % _n, _g), _mul(r * w % _n, publicKey));
+    return point != null && point.x % _n == r;
+  } catch (_) {
+    return false;
+  }
+}
+
+EcPoint? pointFromHex(String? hex) {
+  final h = (hex ?? '').replaceFirst('0x', '');
+  if (h.length != 130 || !h.startsWith('04')) return null;
+  return EcPoint(BigInt.parse(h.substring(2, 66), radix: 16), BigInt.parse(h.substring(66), radix: 16));
+}

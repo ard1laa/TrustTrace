@@ -157,6 +157,7 @@ class _TrustTraceAppState extends State<TrustTraceApp> with WidgetsBindingObserv
     final home = switch (role) {
       'admin' => AdminPortalScreen(adminUser: user, students: _students, credentials: _credentials, accessRequests: _accessRequests, onRefresh: _refresh),
       'recruiter' => QrVerifierScreen(recruiter: user, students: _students, credentials: _credentials, offline: _offline),
+      'operator' => const _OperatorNotice(),
       _ => StudentWalletScreen(student: user, credentials: _credentials, offline: _offline, onRefresh: _refresh),
     };
 
@@ -168,7 +169,7 @@ class _TrustTraceAppState extends State<TrustTraceApp> with WidgetsBindingObserv
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              switch (role) { 'admin' => 'Registrar', 'recruiter' => 'Verifier', _ => 'Wallet' },
+              switch (role) { 'admin' => 'Registrar', 'recruiter' => 'Verifier', 'operator' => 'Platform Operator', _ => 'Wallet' },
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
             ),
@@ -202,12 +203,38 @@ class _TrustTraceAppState extends State<TrustTraceApp> with WidgetsBindingObserv
         labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
         destinations: [
           NavigationDestination(
-            icon: Icon(switch (role) { 'admin' => Icons.account_balance_outlined, 'recruiter' => Icons.qr_code_scanner_rounded, _ => Icons.account_balance_wallet_outlined }),
-            label: switch (role) { 'admin' => 'Registrar', 'recruiter' => 'Verify', _ => 'Wallet' },
+            icon: Icon(switch (role) {
+              'admin' || 'operator' => Icons.account_balance_outlined,
+              'recruiter' => Icons.qr_code_scanner_rounded,
+              _ => Icons.account_balance_wallet_outlined
+            }),
+            label: switch (role) { 'admin' => 'Registrar', 'recruiter' => 'Verify', 'operator' => 'Operator', _ => 'Wallet' },
           ),
           const NavigationDestination(icon: Icon(Icons.person_outline), selectedIcon: Icon(Icons.person), label: 'Profile'),
         ],
       ),
     );
+  }
+}
+
+/// The Platform Operator's tools (institution registry and requests) are on
+/// the website; the app explains where to find them.
+class _OperatorNotice extends StatelessWidget {
+  const _OperatorNotice();
+
+  @override
+  Widget build(BuildContext context) {
+    return ListView(padding: const EdgeInsets.all(16), children: [
+      SectionCard(
+        title: 'Platform Operator',
+        icon: Icons.account_balance_outlined,
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('The institution registry, institution requests and first-registrar approvals are managed on the TrustTrace website.',
+              style: TextStyle(fontSize: 13.5)),
+          const SizedBox(height: 10),
+          SelectableText(ApiService.webOrigin, style: TextStyle(fontSize: 12.5, color: Theme.of(context).hintColor)),
+        ]),
+      ),
+    ]);
   }
 }

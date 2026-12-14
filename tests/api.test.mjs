@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { startServer, startJwks, idToken, mintAccessToken, decodeJwt, ROOT } from './helpers.mjs';
+import { startServer, startJwks, idToken, mintAccessToken, decodeJwt, ROOT, OPERATOR } from './helpers.mjs';
 
 let srv;
 let jwks;
@@ -18,10 +18,18 @@ const register = (body) =>
 
 before(async () => {
   jwks = await startJwks();
-  srv = await startServer({ OAUTH_TEST_JWKS_URL: jwks.url });
+  srv = await startServer({ OAUTH_TEST_JWKS_URL: jwks.url }, { operator: true });
   call = srv.call;
   const unlock = await call('/auth/developer/unlock', { method: 'POST', body: { key: 'test-key' } });
   dev = unlock.data.developerToken;
+  // Registrars only act within their own institution. The seeded demo
+  // registrar's fictional institution isn't in the registry, so the Platform
+  // Operator links it to UTM (where the test students register), exactly as
+  // they would resolve an unmatched account after the migration.
+  const operatorToken = (await call('/auth/login', { method: 'POST', body: OPERATOR })).data.token;
+  const utm = (await call('/institutions?category=IPTA')).data.institutions.find((i) => i.acronym === 'UTM');
+  const linked = await call('/operator/users/demo-admin-registrar/institution', { method: 'POST', token: operatorToken, body: { institutionId: utm.id } });
+  assert.equal(linked.status, 200, JSON.stringify(linked.data));
   adminToken = (await call('/auth/demo-login', { method: 'POST', body: { userId: 'demo-admin-registrar' }, dev })).data.token;
 });
 
@@ -32,11 +40,12 @@ after(() => {
 
 // ---------------------------------------------------------------------------
 describe('sessions', () => {
-  test('sign-in returns a 2-hour access token and a refresh token', async () => {
+  test('sign-in returns a 30-minute access token and a refresh token', async () => {
     const r = await register({ name: 'Sam Lee', email: 'sam@student.utm.my' });
     assert.equal(r.status, 200);
     const p = decodeJwt(r.data.token);
-    assert.equal(p.exp - p.iat, 7200);
+    assert.equal(p.exp - p.iat, 1800);
+    assert.equal(r.data.expiresIn, 1800);
     assert.ok(p.sid);
     assert.match(r.data.refreshToken, /^rt1\./);
     assert.ok(!('sessions' in r.data.user), 'sessions must never be sent to the client');
@@ -173,11 +182,11 @@ describe('profile & settings', () => {
 });
 
 // ---------------------------------------------------------------------------
-describe('Google & Apple sign-in', () => {
+describe('Google sign-in', () => {
   test('providers endpoint reports configuration (and setup hints outside production)', async () => {
     const r = await call('/auth/providers');
     assert.equal(r.data.google.enabled, true);
-    assert.equal(r.data.apple.enabled, true);
+    assert.equal(r.data.apple, undefined, 'Apple sign-in was removed');
     assert.equal(r.data.setupHints, true);
   });
 
@@ -223,7 +232,10 @@ describe('Google & Apple sign-in', () => {
 
   test('the owner can link Google from inside the account, then sign in with it', async () => {
     const login = await call('/auth/login', { method: 'POST', body: { email: 'victim@gmail.com', password: 'password123' } });
-    const link = await call('/auth/link/google', { method: 'POST', token: login.data.token, body: { idToken: idToken({ sub: 'g-victim', email: 'victim@gmail.com' }) } });
+    const noPassword = await call('/auth/link/google', { method: 'POST', token: login.data.token, body: { idToken: idToken({ sub: 'g-victim', email: 'victim@gmail.com' }) } });
+    assert.equal(noPassword.status, 401, 'linking needs the current password too');
+    assert.equal(noPassword.data.code, 'REAUTH_REQUIRED');
+    const link = await call('/auth/link/google', { method: 'POST', token: login.data.token, body: { idToken: idToken({ sub: 'g-victim', email: 'victim@gmail.com' }), currentPassword: 'password123' } });
     assert.equal(link.status, 200);
     assert.deepEqual(link.data.user.linkedProviders, ['google']);
     const signin = await call('/auth/oauth/google', { method: 'POST', body: { idToken: idToken({ sub: 'g-victim', email: 'victim@gmail.com' }) } });
@@ -231,7 +243,7 @@ describe('Google & Apple sign-in', () => {
     const steal = await call('/auth/link/google', {
       method: 'POST',
       token: (await call('/auth/login', { method: 'POST', body: { email: 'sam@student.utm.my', password: 'newpass456' } })).data.token,
-      body: { idToken: idToken({ sub: 'g-victim', email: 'victim@gmail.com' }) }
+      body: { idToken: idToken({ sub: 'g-victim', email: 'victim@gmail.com' }), currentPassword: 'newpass456' }
     });
     assert.equal(steal.status, 409, 'a Google account can only be linked to one TrustTrace account');
   });
@@ -247,11 +259,17 @@ describe('Google & Apple sign-in', () => {
     assert.equal((await call('/auth/oauth/google', { method: 'POST', body: { idToken: tampered } })).status, 401);
   });
 
-  test('Apple sign-up works the same way', async () => {
-    const t = idToken({ provider: 'apple', sub: 'a-1', email: 'abc123@privaterelay.appleid.com' });
-    const r = await call('/auth/oauth/apple', { method: 'POST', body: { idToken: t, signup: true, role: 'student', name: 'Apple User', university: 'UM', fieldOfStudy: 'law' } });
-    assert.equal(r.status, 200);
-    assert.deepEqual(r.data.user.linkedProviders, ['apple']);
+  test('Apple sign-in is gone: its routes 404 and Apple-issued tokens are refused', async () => {
+    const t = idToken({ iss: 'https://appleid.apple.com', sub: 'a-1', email: 'abc123@privaterelay.appleid.com' });
+    const body = { idToken: t, signup: true, role: 'student', name: 'Apple User', university: 'UM', fieldOfStudy: 'law' };
+    assert.equal((await call('/auth/oauth/apple', { method: 'POST', body })).status, 404);
+    assert.equal((await call('/auth/oauth/apple/callback', { method: 'POST', body: { id_token: t } })).status, 404);
+    const login = await call('/auth/login', { method: 'POST', body: { email: 'victim@gmail.com', password: 'password123' } });
+    assert.equal((await call('/auth/link/apple', { method: 'POST', token: login.data.token, body: { idToken: t } })).status, 404);
+    // Even on the Google route, a token from another issuer is refused.
+    const viaGoogle = await call('/auth/oauth/google', { method: 'POST', body });
+    assert.equal(viaGoogle.status, 401);
+    assert.match(viaGoogle.data.error, /issuer/i);
   });
 });
 
@@ -319,13 +337,20 @@ describe('certificates and QR links', { skip: !ocrAvailable && 'no layout OCR on
     assert.ok(r.data.credential.aiForensics.editedAfterScan.length);
   });
 
-  test('a forged name is rejected and cannot be issued', async () => {
+  test('a pasted name is caught and sent to the registrar (image analysis is evidence, not proof)', async () => {
     // In the synthetic set the forger pastes their own name (Lim Wei Jie) onto someone else's certificate.
+    // Stage 3: signs of editing found by image analysis never reject on their own.
     const forger = (await register({ name: 'Lim Wei Jie', email: 'weijie@student.utm.my' })).data;
     const scan = await upload(forger.token, 'ribbons_forged_name_resaved.jpg');
-    assert.equal(scan.data.forensics.outcome, 'rejected', scan.data.forensics.verdict);
+    assert.equal(scan.data.forensics.outcome, 'review', scan.data.forensics.verdict);
+    const tamper = scan.data.forensics.gates.find((g) => g.id === 'gate_tamper');
+    assert.equal(tamper.status, 'warn');
+    assert.equal(tamper.requiresHumanReview, true);
+    assert.match(tamper.detail, /not proof/);
+    assert.ok(!/fraud|forged/i.test(tamper.statusLabel), tamper.statusLabel);
     const r = await call('/credentials/issue', { method: 'POST', token: forger.token, body: { ...scan.data.extracted, scanToken: scan.data.scanToken } });
-    assert.equal(r.status, 422);
+    assert.equal(r.status, 200);
+    assert.equal(r.data.credential.state, 'Draft', 'not minted: a registrar decides');
   });
 
   test('an unreadable upload is "unable to verify" and goes to the registrar, not minted', async () => {
@@ -357,27 +382,35 @@ describe('certificates and QR links', { skip: !ocrAvailable && 'no layout OCR on
   });
 
   test('short QR links resolve (any case, dashes ok); private and unknown links do not', async () => {
-    const users = await call('/users');
-    const me = users.data.students.find((u) => u.id === student.user.id);
-    assert.match(me.shareCode, /^[0-9a-z]{8}$/);
-    const ok = await call('/verify', { method: 'POST', body: { candidateLookup: `https://trusttrace.example/v/${me.shareCode}` } });
+    // Expiring share links, as the QR screen creates them.
+    const portfolio = await call('/share-links', { method: 'POST', token: student.token, body: { kind: 'portfolio' } });
+    assert.match(portfolio.data.code, /^[0-9a-z]{8}$/);
+    const ok = await call('/verify', { method: 'POST', body: { candidateLookup: `https://trusttrace.example/v/${portfolio.data.code}` } });
     assert.equal(ok.data.candidate.id, student.user.id);
-    assert.ok(ok.data.candidateCredentials[0].verifiableCredential.proof.r, 'signed data is returned for local signature checks');
-    const code = credential.shareCode.toUpperCase();
+    assert.ok(ok.data.candidateCredentials[0].verifiableCredential.proof.proofValue, 'signed data is returned for local signature checks');
+    const credLink = await call('/share-links', { method: 'POST', token: student.token, body: { kind: 'credential', credentialId: credential.id } });
+    credential.linkCode = credLink.data.code;
+    const code = credLink.data.code.toUpperCase();
     const dashed = await call('/verify', { method: 'POST', body: { candidateLookup: `${code.slice(0, 4)}-${code.slice(4)}` } });
     assert.equal(dashed.data.credential.id, credential.id);
     assert.equal((await call('/verify', { method: 'POST', body: { candidateLookup: 'https://x/v/zzzzzzzz' } })).status, 404);
+    // The old permanent code derived from the record id no longer works.
+    const old = await call('/verify', { method: 'POST', body: { candidateLookup: `https://x/v/${credential.shareCode}` } });
+    assert.equal(old.status, 410);
+    assert.equal(old.data.code, 'LEGACY_LINK_UNSUPPORTED');
 
     await call(`/credentials/${credential.id}/privacy`, { method: 'PATCH', token: student.token, body: { isPublic: false } });
-    assert.equal((await call('/verify', { method: 'POST', body: { candidateLookup: `https://x/v/${credential.shareCode}` } })).status, 404);
-    assert.equal((await call('/verify', { method: 'POST', body: { credentialId: credential.id } })).status, 404, 'private credentials are hidden from ID lookups too');
+    assert.equal((await call('/verify', { method: 'POST', body: { candidateLookup: `https://x/v/${credential.linkCode}` } })).status, 404);
+    assert.equal((await call('/verify', { method: 'POST', body: { credentialId: credential.id } })).status, 401, 'anonymous visitors cannot look credentials up by ID');
+    const recruiterToken = (await call('/auth/demo-login', { method: 'POST', body: { userId: 'demo-recruiter-global' }, dev })).data.token;
+    assert.equal((await call('/verify', { method: 'POST', token: recruiterToken, body: { credentialId: credential.id } })).status, 404, 'private credentials are hidden from ID lookups too');
     assert.equal((await call('/verify', { method: 'POST', token: student.token, body: { credentialId: credential.id } })).status, 200, 'the owner can still look it up');
     await call(`/credentials/${credential.id}/privacy`, { method: 'PATCH', token: student.token, body: { isPublic: true } });
   });
 
   test('revoked credentials are still shown — marked revoked — via their link', async () => {
     await call(`/credentials/${credential.id}/revoke`, { method: 'POST', token: adminToken, body: { reason: 'test' } });
-    const r = await call('/verify', { method: 'POST', body: { candidateLookup: credential.shareCode } });
+    const r = await call('/verify', { method: 'POST', body: { candidateLookup: credential.linkCode } });
     assert.equal(r.status, 200);
     assert.equal(r.data.credential.state, 'Revoked');
   });

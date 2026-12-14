@@ -9,7 +9,7 @@ React web app + Node/Express API + Flutter mobile app, all sharing one API.
 - **QR verification:** short-link QR codes (`/v/<code>`) that scan from a distance; signatures are checked on the recruiter's device. An Offline QR option works with no connection.
 
 **New here? Follow [README_LOCAL_SETUP.md](README_LOCAL_SETUP.md)** for a step-by-step setup and daily routine (or just run `./start.sh`).
-Google/Apple sign-in setup: [docs/SOCIAL_SIGN_IN.md](docs/SOCIAL_SIGN_IN.md).
+Google sign-in setup: [docs/SOCIAL_SIGN_IN.md](docs/SOCIAL_SIGN_IN.md).
 
 ## Run locally
 
@@ -59,11 +59,82 @@ Refresh" prompt instead of a reload mid-task.
 
 ### Sessions
 
-Sign-in returns a 2-hour access token and a 30-day rotating refresh token (`ACCESS_TOKEN_TTL_MINUTES`,
+Sign-in returns a 30-minute access token and a 30-day rotating refresh token (`ACCESS_TOKEN_TTL_MINUTES`,
 `REFRESH_TOKEN_TTL_DAYS`). Web (`src/lib/api.js`) and mobile (`ApiService`) refresh shortly before
 expiry and after any `401 SESSION_EXPIRED`, then retry the request once. If the session can't be
 renewed, the app returns to sign-in with "Session expired. Please log in again." Signing out ends the
 session on the server. Changing your password signs out your other devices.
+
+Email sign-up is confirmed by a link sent to the address (opened together with the chosen password);
+no account exists until then, and every address gets the same "we sent an email" answer. Email sign-up
+therefore needs email delivery — for local development set `EMAIL_TRANSPORT=outbox` and open the link
+from `server/data/outbox/`. Google sign-up is immediate (Google verifies the address).
+
+Sensitive account changes need re-authentication — the current password, or a fresh sign-in with the
+linked Google account: changing the sign-in email, setting a first password on a Google-only account,
+and linking or unlinking Google (the last sign-in method can't be removed). Confirming an email change
+signs out every other session. A new email only becomes active after the link sent to it is opened (single use,
+1 hour); until then the old address keeps working. Only the account owner can change their email.
+Access tokens are accepted in the `Authorization` header only, never in URLs.
+
+### Permissions, cross-institution review and audit log (Stage 2)
+
+Registrars act only on their own institution's records, plus certificates their institution
+reviews as an event's organiser. Either institution may approve or reject (with a reason); if
+they disagree, the Platform Operator makes the final decision and both institutional decisions
+stay on record. Important actions go into an append-only, hash-chained audit log. Details,
+the permission table, limitations and the data-migration plan: [docs/STAGE2.md](docs/STAGE2.md).
+
+### Certificate detection (Stage 3)
+
+Only reliable findings reject automatically (a clearly different recipient name, a file that
+declares it was AI-generated, a file already registered to another student). Image-forensics
+signals, template similarity, file names, model opinions and missing online records send the
+certificate to a registrar instead, with an explanation. Every check reports whether it ran,
+how certain it is and the evidence behind it. Details and the measured results:
+[docs/STAGE3.md](docs/STAGE3.md).
+
+### Original certificate files (Stage 4)
+
+The uploaded file is kept unmodified and encrypted outside the database (local folder in
+development, any private S3-compatible bucket in production, or off). The student can reopen
+it and decide per certificate whether approved recruiters may view it (off by default);
+reviewing registrars can always view it. Every request is authorised by the server, nothing
+has a public URL, and QR verification never exposes originals. Details, storage settings and
+the retention decisions still open: [docs/STAGE4.md](docs/STAGE4.md).
+
+### Signing keys, Credential v2 and both QR codes (Stage 5)
+
+Every institution signs with its own ECDSA P-256 key (`did:trusttrace:institution:<code>#key-N`),
+kept encrypted outside the database; the old shared key can only verify older credentials. New
+credentials use a canonical "Credential v2" format whose subject is a random pseudonymous reference
+— no name, student ID or email is signed, so future blockchain records stay pseudonymous. Students
+share either a **Quick scan** QR (short link, checked live) or an **Offline QR** (the signed
+credentials themselves, checked on the scanning device even without internet). Details, migration
+and rollback: [docs/STAGE5.md](docs/STAGE5.md).
+
+### IPFS publishing (Stage 6)
+
+Approved **public, non-personal** assets (blank certificate templates, institution logos, approved
+metadata) can be published to IPFS through a replaceable provider (Pinata first; a local mock for
+development and tests). Every upload is classified first — unclassified content, original
+certificates, credentials, personal data and secrets are refused — and retrieved content is
+verified against its recorded hash. Off by default; real uploads need explicit approval
+(`IPFS_ALLOW_PUBLIC_UPLOADS`). Details: [docs/STAGE6.md](docs/STAGE6.md).
+
+### Local blockchain (Stage 7)
+
+A local four-validator Hyperledger Besu network (IBFT 2.0) and a minimal registry contract record
+each issued credential's hash and pseudonymous reference, and whether it is revoked — no personal
+data on-chain. The Stage 5 signature stays the proof of authenticity; verification reports
+signature, registry and blockchain status separately. Off by default; local development only.
+`npm run chain -- setup | start | deploy | status | stop`. Details: [docs/STAGE7.md](docs/STAGE7.md).
+
+### Integration and readiness (Stage 8)
+
+End-to-end tests across all stages and roles, the real-chain credential lifecycle, browser checks,
+the keyring and database-migration readiness, and what is still needed before deployment:
+[docs/STAGE8.md](docs/STAGE8.md). TrustTrace is demonstration-ready, not production-ready.
 
 ### QR codes
 
@@ -80,15 +151,16 @@ MongoDB (via Mongoose) is the primary store when `MONGODB_URI` is set: users, cr
 admin approval queue, ledger logs, and registries. The first time the app connects to an empty
 cluster, it migrates the local JSON data. Writes are diffed and only changed documents are written.
 
-Keep `REGISTRAR_PRIVATE_SEED` the same across deployments; credentials signed under one seed won't
-verify under another.
+Each institution signs credentials with its own key from the encrypted keyring
+(`KEYRING_ENCRYPTION_KEY`; keep the keyring file on a persistent, backed-up disk). The old shared
+registrar key only verifies credentials issued before Stage 5 — see [docs/STAGE5.md](docs/STAGE5.md).
 
-## Google & Apple sign-in
+## Google sign-in
 
 Full setup: [docs/SOCIAL_SIGN_IN.md](docs/SOCIAL_SIGN_IN.md). In short:
-- Set `GOOGLE_CLIENT_ID` (+ `GOOGLE_IOS_CLIENT_ID`) and/or `APPLE_SERVICE_ID` / `APPLE_BUNDLE_ID`. Until you do, development servers show the buttons greyed out with a setup note, and production hides them.
+- Set `GOOGLE_CLIENT_ID` (+ `GOOGLE_IOS_CLIENT_ID`). Until you do, development servers show the button greyed out with a setup note, and production hides it. (Sign in with Apple was removed in Stage 1.)
 - The server verifies every identity token (signature, issuer, audience, expiry).
-- New users choose their account type in the normal sign-up steps. Recruiter and staff roles still need registrar approval.
+- New users choose their account type in the normal sign-up steps. Recruiter accounts need Platform Operator approval; registrar accounts need approval from their institution (or the Platform Operator).
 - An email that already has an account is never linked silently: sign in, then link from Profile → Security.
 
 ## Mobile app
@@ -105,7 +177,7 @@ web appear on mobile immediately via `GET /api/events` (server-sent events).
 ## Tests
 
 ```bash
-npm test               # API end-to-end: sessions, roles, Google/Apple (signed test tokens), scanner, QR privacy
+npm test               # API end-to-end: sessions, roles, Google (signed test tokens), scanner, QR privacy
 npm run eval:scanner   # scanner accuracy on labelled samples (add your own in test-data/scanner/real/)
 npm run test:flutter   # crypto parity, taxonomy, session refresh, sign-in buttons, layouts
 ```

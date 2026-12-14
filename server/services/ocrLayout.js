@@ -6,6 +6,15 @@
 //
 // Provider order: Google Cloud Vision (GOOGLE_VISION_API_KEY) → macOS Vision
 // helper (server/ocr/vision_layout) → plain text lines (no boxes).
+//
+// OCR_PROVIDER (optional) pins the choice: auto (default) | google | apple | none.
+// The macOS helper only exists on a Mac, so a Linux server needs
+// GOOGLE_VISION_API_KEY; without any provider every upload is "unable to verify
+// automatically" and goes to a registrar (it is never marked valid).
+//
+// Every layout says which provider produced it and whether the text can be
+// trusted as evidence: text from the server's own OCR is; text a browser sends
+// (on-device OCR) is not, because a client could send anything.
 import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
@@ -166,11 +175,20 @@ function rememberedLevel() {
 }
 let visionLevel = process.env.TT_VISION_LEVEL === 'fast' ? 'fast' : process.env.TT_VISION_LEVEL === 'accurate' ? 'auto' : rememberedLevel();
 
+// The helpers are local binaries that need no secrets: the keyring
+// encryption keys are never passed on to them (Stage 9B).
+const SECRET_ENV = ['KEYRING_ENCRYPTION_KEY', 'KEYRING_PREVIOUS_KEYS'];
+export function helperEnv(extra = {}) {
+  const env = { ...process.env, ...extra };
+  for (const name of SECRET_ENV) delete env[name];
+  return env;
+}
+
 async function macVisionLayout(buffer, mimeType) {
   if (process.platform !== 'darwin' || !fs.existsSync(HELPER)) return null;
   return withTempFile(buffer, mimeType, async (file) => {
     // First call after boot loads the Vision model, which can take a while.
-    const env = visionLevel === 'fast' ? { ...process.env, TT_VISION_LEVEL: 'fast' } : process.env;
+    const env = helperEnv(visionLevel === 'fast' ? { TT_VISION_LEVEL: 'fast' } : {});
     const { stdout } = await execFileAsync(HELPER, [file], { timeout: 90000, maxBuffer: 8 * 1024 * 1024, env });
     const parsed = JSON.parse(stdout);
     if (parsed.level === 'fast' && visionLevel !== 'fast') {
@@ -204,6 +222,9 @@ async function macVisionLayout(buffer, mimeType) {
       });
     const filled = (parsed.fastLines || []).map(toLine).filter((l) => l.box && !covered(l.box));
     const lines = [...primary, ...filled].sort((a, b) => a.box.y - b.box.y || a.box.x - b.box.x);
+    // The fast recogniser reports a fixed 0.5 for every line: that is "not
+    // measured", not a real confidence, so it is reported as unknown.
+    if (lines.length && lines.every((l) => l.confidence === 0.5)) for (const l of lines) l.confidence = null;
     const provider = parsed.level === 'fast' ? 'Apple Vision (fast)' : filled.length ? 'Apple Vision (accurate + fast)' : 'Apple Vision';
     return { provider, hasBoxes: true, width: parsed.width, height: parsed.height, lines };
   });
@@ -212,40 +233,76 @@ async function macVisionLayout(buffer, mimeType) {
 async function legacyMacOcr(buffer, mimeType) {
   if (process.platform !== 'darwin' || !fs.existsSync(LEGACY_HELPER)) return null;
   return withTempFile(buffer, mimeType, async (file) => {
-    const { stdout } = await execFileAsync(LEGACY_HELPER, [file], { timeout: 20000 });
+    const { stdout } = await execFileAsync(LEGACY_HELPER, [file], { timeout: 20000, env: helperEnv() });
     const parsed = JSON.parse(stdout.trim());
     const lines = (parsed.ocrLines || []).map((t) => lineFrom(t, null));
     return { provider: 'Apple Vision (text only)', hasBoxes: false, width: null, height: null, lines };
   });
 }
 
-export function textOnlyLayout(text, provider = 'Text') {
+// `trusted: false` for text that did not come from the server's own OCR.
+export function textOnlyLayout(text, provider = 'Text', { trusted = false } = {}) {
   const lines = String(text || '')
     .split(/\r?\n/)
     .map((t) => t.trim())
     .filter(Boolean)
-    .map((t) => lineFrom(t, null));
-  return { provider, hasBoxes: false, width: null, height: null, lines };
+    .slice(0, 200)
+    .map((t) => lineFrom(t.slice(0, 300), null, { confidence: null }));
+  return { provider, hasBoxes: false, trusted, width: null, height: null, lines, attempted: [] };
 }
 
+export function ocrProviderSetting(env = process.env) {
+  const v = String(env.OCR_PROVIDER || 'auto').trim().toLowerCase();
+  return ['auto', 'google', 'apple', 'none'].includes(v) ? v : 'auto';
+}
+
+// Which server-side OCR is usable here (for start-up warnings and /api/status).
+export function ocrCapabilities(env = process.env) {
+  const setting = ocrProviderSetting(env);
+  const google = Boolean((env.GOOGLE_VISION_API_KEY || '').trim()) && ['auto', 'google'].includes(setting);
+  const apple = process.platform === 'darwin' && fs.existsSync(HELPER) && ['auto', 'apple'].includes(setting);
+  return { setting, google, apple, any: google || apple };
+}
+
+/**
+ * Runs the configured providers in order. Returns the layout plus
+ * `attempted: [{ provider, result }]` (result: ok | empty | error | unavailable |
+ * not_configured | disabled) and `errors` (messages without keys or URLs).
+ */
 export async function extractLayout(buffer, mimeType) {
   const errors = [];
+  const attempted = [];
+  const setting = ocrProviderSetting();
   const key = (process.env.GOOGLE_VISION_API_KEY || '').trim();
-  const attempts = [
-    key ? () => googleVisionLayout(buffer, mimeType, key) : null,
-    () => macVisionLayout(buffer, mimeType),
-    () => legacyMacOcr(buffer, mimeType)
-  ].filter(Boolean);
-
-  for (const attempt of attempts) {
+  const providers = [
+    { name: 'Google Cloud Vision', allowed: ['auto', 'google'].includes(setting), configured: Boolean(key), run: () => googleVisionLayout(buffer, mimeType, key) },
+    { name: 'Apple Vision', allowed: ['auto', 'apple'].includes(setting), configured: process.platform === 'darwin' && fs.existsSync(HELPER), run: () => macVisionLayout(buffer, mimeType) },
+    { name: 'Apple Vision (text only)', allowed: ['auto', 'apple'].includes(setting), configured: process.platform === 'darwin' && fs.existsSync(LEGACY_HELPER), run: () => legacyMacOcr(buffer, mimeType) }
+  ];
+  for (const p of providers) {
+    if (!p.allowed) {
+      attempted.push({ provider: p.name, result: 'disabled' });
+      continue;
+    }
+    if (!p.configured) {
+      attempted.push({ provider: p.name, result: p.name.startsWith('Google') ? 'not_configured' : 'unavailable' });
+      continue;
+    }
     try {
-      const layout = await attempt();
-      if (layout?.lines?.length) return { ...layout, errors };
+      const layout = await p.run();
+      if (layout?.lines?.length) {
+        attempted.push({ provider: p.name, result: 'ok' });
+        return { ...layout, trusted: true, errors, attempted };
+      }
+      attempted.push({ provider: p.name, result: 'empty' });
     } catch (err) {
-      errors.push(err.message);
+      // Messages are kept short and never include the request URL (which holds the key).
+      const message = String(err?.message || 'failed').replace(/key=[^&\s]+/gi, 'key=…').slice(0, 120);
+      errors.push(`${p.name}: ${message}`);
+      attempted.push({ provider: p.name, result: 'error' });
     }
   }
-  return { provider: 'none', hasBoxes: false, width: null, height: null, lines: [], errors };
+  return { provider: 'none', hasBoxes: false, trusted: true, width: null, height: null, lines: [], errors, attempted };
 }
 
 // Loads the Vision model at boot so the first upload isn't slow.

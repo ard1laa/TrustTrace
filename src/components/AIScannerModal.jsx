@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   X, Upload, Camera, ShieldCheck, ShieldAlert, Loader2, AlertCircle, RotateCcw, Lock, CheckCircle2, XCircle,
-  Clock, FileText, Sun, Focus, Layers, Sparkles, ChevronDown, AlertTriangle, ExternalLink, ArrowRight, Globe2, HelpCircle
+  Clock, FileText, Sun, Focus, Layers, Sparkles, ChevronDown, AlertTriangle, ExternalLink, ArrowRight, Globe2, HelpCircle,
+  MinusCircle
 } from 'lucide-react';
 import { analyzeImageDataUrl } from '../../shared/documentGeometry.js';
 import { axisNames, resolveField } from '../../shared/skillTaxonomy.js';
@@ -32,6 +33,8 @@ function GateIcon({ status }) {
   if (status === 'warn') return <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />;
   if (status === 'fail') return <XCircle className="w-4 h-4 text-red-600 shrink-0" />;
   if (status === 'inconclusive') return <HelpCircle className="w-4 h-4 text-slate-500 shrink-0" />;
+  // An optional check that didn't run (e.g. the online event look-up is off).
+  if (status === 'skipped') return <MinusCircle className="w-4 h-4 text-slate-400 shrink-0" />;
   return <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />;
 }
 
@@ -234,7 +237,7 @@ export default function AIScannerModal({ isOpen, onClose, currentUser, onCredent
       </div>
       <p className="mt-1 text-xs text-[#666666] dark:text-[#8B949E]">
         {outcome === 'verified'
-          ? `No problems found in ${gates.length} checks.`
+          ? `No problems found in ${gates.filter((g) => g.status !== 'skipped').length} checks. Automatic checks can’t prove a certificate is genuine, but nothing suspicious was found.`
           : outcome === 'review'
           ? 'Something needs a closer look (see below). You can still submit it — a registrar will review it before it is minted.'
           : outcome === 'inconclusive'
@@ -244,7 +247,7 @@ export default function AIScannerModal({ isOpen, onClose, currentUser, onCredent
       {outcome !== 'verified' && (
         <ul className="mt-2 space-y-1">
           {gates
-            .filter((g) => g.status !== 'pass')
+            .filter((g) => !['pass', 'skipped'].includes(g.status))
             .map((g) => (
               <li key={g.id} className="text-xs flex gap-1.5">
                 <GateIcon status={g.status} />
@@ -357,7 +360,7 @@ export default function AIScannerModal({ isOpen, onClose, currentUser, onCredent
                 <button type="button" onClick={() => setShowGates((v) => !v)} className="w-full p-3 flex items-center justify-between gap-2 text-left">
                   <span className={`flex items-center gap-2 text-xs font-bold ${look.text}`}>
                     <look.icon className="w-4 h-4" />
-                    {outcome === 'verified' ? `Verified — no problems in ${gates.length} checks` : look.title}
+                    {outcome === 'verified' ? `Verified — no problems in ${gates.filter((g) => g.status !== 'skipped').length} checks` : look.title}
                   </span>
                   <ChevronDown className={`w-4 h-4 text-[#666666] transition-transform ${showGates ? 'rotate-180' : ''}`} />
                 </button>

@@ -81,7 +81,7 @@ for (const s of samples) {
     expect: s.expect,
     outcome,
     correct,
-    reasons: f.gates.filter((g) => g.status !== 'pass').map((g) => `${g.statusLabel}`),
+    reasons: f.gates.filter((g) => !['pass', 'skipped'].includes(g.status)).map((g) => `${g.statusLabel}`),
     fields,
     ms: Date.now() - started
   });

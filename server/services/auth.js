@@ -1,8 +1,19 @@
 import crypto from 'crypto';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'trusttrace-dev-secret-change-me';
-// Short-lived access tokens, renewed silently with a rotating refresh token.
-export const ACCESS_TOKEN_TTL_SECONDS = Math.max(60, Number(process.env.ACCESS_TOKEN_TTL_MINUTES || 120) * 60);
+// Publicly known values (they appear in this repository). Production refuses to
+// start with any of them — see server/services/config.js.
+export const KNOWN_DEV_JWT_SECRETS = ['trusttrace-dev-secret-change-me'];
+// No fixed fallback: without JWT_SECRET (development/test only — production
+// refuses to start) each server process signs with its own random secret, so
+// no publicly known value can ever mint a valid token. Access tokens issued
+// before a restart stop working; clients renew them with their refresh token
+// (refresh tokens are stored hashed and don't depend on this secret).
+const JWT_SECRET = (process.env.JWT_SECRET || '').trim() || crypto.randomBytes(48).toString('hex');
+// Short-lived access tokens (30 minutes by default), renewed silently with a
+// rotating refresh token. ACCESS_TOKEN_TTL_MINUTES may shorten or lengthen
+// this (1–120 minutes).
+const ACCESS_TOKEN_TTL_MINUTES = Number(process.env.ACCESS_TOKEN_TTL_MINUTES || 30);
+export const ACCESS_TOKEN_TTL_SECONDS = Math.round(Math.min(120, Math.max(1, Number.isFinite(ACCESS_TOKEN_TTL_MINUTES) ? ACCESS_TOKEN_TTL_MINUTES : 30)) * 60);
 const REFRESH_IDLE_DAYS = Math.max(1, Number(process.env.REFRESH_TOKEN_TTL_DAYS || 30));
 const REFRESH_MAX_DAYS = 180;
 const MAX_SESSIONS = 10;
@@ -10,9 +21,6 @@ const MAX_SESSIONS = 10;
 const ROTATION_GRACE_MS = 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-if (!process.env.JWT_SECRET && process.env.NODE_ENV === 'production') {
-  console.warn('[auth] JWT_SECRET is not set; using an insecure development secret.');
-}
 
 // ---------------------------------------------------------------------------
 // Passwords: salted scrypt, stored as "scrypt$<salt>$<hash>". Legacy unsalted
@@ -88,6 +96,34 @@ export function openPayload(token) {
   if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return { error: 'invalid' };
   try {
     const { p, exp } = JSON.parse(Buffer.from(body, 'base64url').toString('utf-8'));
+    if (exp < Math.floor(Date.now() / 1000)) return { error: 'expired' };
+    return { payload: p };
+  } catch {
+    return { error: 'invalid' };
+  }
+}
+
+// Private sealed payloads: like sealPayload, but encrypted (AES-256-GCM) as
+// well as authenticated, for values a client carries but must not read — e.g.
+// the storage reference of an uploaded original, or a viewing grant.
+const privateKey = () => crypto.createHash('sha256').update(`${JWT_SECRET}:private-payload`).digest();
+
+export function sealPrivatePayload(payload, ttlSeconds) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', privateKey(), iv);
+  const plain = Buffer.from(JSON.stringify({ p: payload, exp: Math.floor(Date.now() / 1000) + ttlSeconds }));
+  const ct = Buffer.concat([cipher.update(plain), cipher.final()]);
+  return `p1.${iv.toString('base64url')}.${ct.toString('base64url')}.${cipher.getAuthTag().toString('base64url')}`;
+}
+
+// Returns { payload } or { error: 'invalid' | 'expired' }.
+export function openPrivatePayload(token) {
+  const [v, iv, ct, tag] = String(token || '').split('.');
+  if (v !== 'p1' || !iv || !ct || !tag) return { error: 'invalid' };
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', privateKey(), Buffer.from(iv, 'base64url'));
+    decipher.setAuthTag(Buffer.from(tag, 'base64url'));
+    const { p, exp } = JSON.parse(Buffer.concat([decipher.update(Buffer.from(ct, 'base64url')), decipher.final()]).toString('utf8'));
     if (exp < Math.floor(Date.now() / 1000)) return { error: 'expired' };
     return { payload: p };
   } catch {
@@ -174,10 +210,21 @@ export function revokeOtherSessions(user, keepSessionId) {
 
 // Express middleware factory. `getUser(id)` resolves the live user record so
 // deleted accounts and role changes take effect immediately.
-export function createAuthMiddleware(getUser) {
+// onDenied(req, reason) (Stage 12, optional) is told when a SIGNED-IN user is
+// refused by a role or ownership check, so the server can audit it.
+export function createAuthMiddleware(getUser, { onDenied = () => {} } = {}) {
+  const denied = (req, reason) => {
+    try {
+      onDenied(req, reason);
+    } catch {
+      // auditing must never break the refusal itself
+    }
+  };
   const resolve = (req) => {
+    // Only the Authorization header is accepted. Tokens in URLs end up in
+    // browser history, Referer headers and proxy logs, so query-string tokens are ignored.
     const header = req.headers.authorization || '';
-    const token = header.startsWith('Bearer ') ? header.slice(7) : req.query.access_token;
+    const token = header.startsWith('Bearer ') ? header.slice(7) : null;
     const payload = verifyJwt(token);
     if (!payload?.id) return null;
     const user = getUser(payload.id) || null;
@@ -215,9 +262,13 @@ export function createAuthMiddleware(getUser) {
   const requireRole = (...roles) => (req, res, next) =>
     requireAuth(req, res, () => {
       if (!roles.includes(req.user.role)) {
+        denied(req, 'role');
         return res.status(403).json({ error: 'You do not have permission to do that.' });
       }
-      if (!isActive(req.user)) return pendingResponse(res, req.user);
+      if (!isActive(req.user)) {
+        denied(req, 'account_not_active');
+        return pendingResponse(res, req.user);
+      }
       next();
     });
 
@@ -227,6 +278,7 @@ export function createAuthMiddleware(getUser) {
       const isSelf = req.user.id === req.params[paramName];
       if (!isSelf && roles.includes(req.user.role) && !isActive(req.user)) return pendingResponse(res, req.user);
       if (!isSelf && !roles.includes(req.user.role)) {
+        denied(req, 'not_owner');
         return res.status(403).json({ error: 'You can only change your own account.' });
       }
       next();
@@ -236,7 +288,7 @@ export function createAuthMiddleware(getUser) {
 }
 
 // ---------------------------------------------------------------------------
-// OAuth ID-token verification (Google & Apple). Uses the providers' published
+// OAuth ID-token verification (Google). Uses Google's published
 // JWKS with node:crypto — no SDKs required.
 // ---------------------------------------------------------------------------
 function splitIds(value) {
@@ -252,11 +304,6 @@ export function oauthConfig() {
       webClientId: splitIds(process.env.GOOGLE_CLIENT_ID)[0] || null,
       iosClientId: process.env.GOOGLE_IOS_CLIENT_ID || null,
       audiences: [...splitIds(process.env.GOOGLE_CLIENT_ID), ...splitIds(process.env.GOOGLE_IOS_CLIENT_ID), ...splitIds(process.env.GOOGLE_ANDROID_CLIENT_ID)]
-    },
-    apple: {
-      serviceId: process.env.APPLE_SERVICE_ID || null,
-      redirectUri: process.env.APPLE_REDIRECT_URI || null,
-      audiences: [...splitIds(process.env.APPLE_SERVICE_ID), ...splitIds(process.env.APPLE_BUNDLE_ID)]
     }
   };
 }
@@ -266,9 +313,6 @@ export function publicProviderConfig() {
   return {
     google: cfg.google.audiences.length
       ? { enabled: true, webClientId: cfg.google.webClientId, iosClientId: cfg.google.iosClientId }
-      : { enabled: false },
-    apple: cfg.apple.audiences.length
-      ? { enabled: true, serviceId: cfg.apple.serviceId, redirectUri: cfg.apple.redirectUri }
       : { enabled: false }
   };
 }
@@ -328,25 +372,7 @@ export async function verifyGoogleIdToken(idToken) {
     email: claims.email || '',
     emailVerified: claims.email_verified === true || claims.email_verified === 'true',
     name: claims.name || '',
-    picture: claims.picture || ''
-  };
-}
-
-export async function verifyAppleIdToken(idToken) {
-  const { apple } = oauthConfig();
-  if (!apple.audiences.length) throw new Error('Apple sign-in is not configured on this server.');
-  const claims = await verifyRs256IdToken(idToken, {
-    jwksUrl: 'https://appleid.apple.com/auth/keys',
-    issuers: ['https://appleid.apple.com'],
-    audiences: apple.audiences
-  });
-  // Apple only shares verified addresses (including private relay ones).
-  return {
-    provider: 'apple',
-    subject: claims.sub,
-    email: claims.email || '',
-    emailVerified: claims.email_verified === undefined || claims.email_verified === true || claims.email_verified === 'true',
-    name: '',
-    picture: ''
+    picture: claims.picture || '',
+    issuedAt: Number(claims.iat) || 0
   };
 }

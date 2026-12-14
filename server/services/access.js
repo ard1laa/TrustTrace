@@ -1,3 +1,4 @@
+import fs from 'fs';
 // Account verification for recruiters and university staff, and the hidden
 // developer mode used to present demo accounts.
 import crypto from 'crypto';
@@ -98,17 +99,44 @@ function safeEqual(a, b) {
   return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
 }
 
+// The developer key: DEVELOPER_ACCESS_KEY, or (Stage 18) a file named by
+// DEVELOPER_ACCESS_KEY_FILE — kept outside the project, readable only by its
+// owner (a file others can read is ignored). The key is never logged or returned.
+function developerKeyValue(env = process.env) {
+  const direct = String(env.DEVELOPER_ACCESS_KEY || '').trim();
+  if (direct) return direct;
+  const file = String(env.DEVELOPER_ACCESS_KEY_FILE || '').trim();
+  if (!file) return '';
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || (process.platform !== 'win32' && (stat.mode & 0o077))) return '';
+    return fs.readFileSync(file, 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
 export function developerKeyConfigured() {
-  return Boolean((process.env.DEVELOPER_ACCESS_KEY || '').trim());
+  return Boolean(developerKeyValue());
 }
 
 export function checkDeveloperKey(key) {
-  const expected = (process.env.DEVELOPER_ACCESS_KEY || '').trim();
+  const expected = developerKeyValue();
   return Boolean(expected) && safeEqual(String(key || '').trim(), expected);
 }
 
-export function issueDeveloperToken(subject) {
-  return signJwt({ scope: 'developer', sub: subject }, DEV_TOKEN_HOURS * 3600);
+// via: 'key' when the developer key itself was checked (needed for the
+// Stage 18 demo account management); 'auto' / 'email' otherwise.
+export function issueDeveloperToken(subject, via = 'key') {
+  return signJwt({ scope: 'developer', sub: subject, via }, DEV_TOKEN_HOURS * 3600);
+}
+
+/** True only for a developer token obtained with the developer KEY (Stage 18). */
+export function hasDeveloperKeyAccess(req) {
+  const token = req.headers['x-developer-token'];
+  if (!token) return false;
+  const payload = verifyJwt(token);
+  return payload?.scope === 'developer' && payload.via === 'key';
 }
 
 // A request is in developer mode when it carries a valid developer token, or

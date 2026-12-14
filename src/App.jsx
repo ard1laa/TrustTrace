@@ -7,6 +7,7 @@ import PendingVerificationScreen from './components/PendingVerificationScreen.js
 import StudentPortal from './portals/StudentPortal.jsx';
 import RecruiterPortal from './portals/RecruiterPortal.jsx';
 import AdminPortal from './portals/AdminPortal.jsx';
+import OperatorPortal from './portals/OperatorPortal.jsx';
 import AIScannerModal from './components/AIScannerModal.jsx';
 import QRCodeModal from './components/QRCodeModal.jsx';
 import TransferRevertModal from './components/TransferRevertModal.jsx';
@@ -15,11 +16,11 @@ import ProfileSettingsModal from './components/ProfileSettingsModal.jsx';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
 import { apiFetch, apiJson, setSession, endSession, getSavedUser, getToken } from './lib/api.js';
 import { saveSnapshot, loadSnapshot, clearSnapshots } from './lib/offlineStore.js';
-import { cacheIssuerDid } from './lib/verification.js';
+import { cacheIssuerDid, refreshKeyRegistry } from './lib/verification.js';
 
-const ROLE_PATHS = { admin: '/admin', recruiter: '/recruiter', student: '/student' };
+const ROLE_PATHS = { admin: '/admin', recruiter: '/recruiter', student: '/student', operator: '/operator' };
 const isVerifyRoute = () =>
-  window.location.pathname === '/verify' || /^\/v\/[0-9a-z]{8}\/?$/i.test(window.location.pathname) || /[#&]tt1=/.test(window.location.hash);
+  window.location.pathname === '/verify' || /^\/v\/[0-9a-z]{8}\/?$/i.test(window.location.pathname) || /[#&]tt[12]=/.test(window.location.hash);
 
 function readTheme() {
   try {
@@ -43,6 +44,7 @@ export default function App() {
   const [recruiterShortlists, setRecruiterShortlists] = useState({});
   const [accessRequests, setAccessRequests] = useState([]);
   const [txLogs, setTxLogs] = useState([]);
+  const [dataRevision, setDataRevision] = useState(0);
   const [dbStatus, setDbStatus] = useState(null);
   const [issuerDidDocument, setIssuerDidDocument] = useState(null);
   const [soliditySource, setSoliditySource] = useState('');
@@ -68,6 +70,21 @@ export default function App() {
     setToast(next);
     if (!options.sticky) setTimeout(() => setToast((prev) => (prev?.id === next.id ? null : prev)), options.duration || 4000);
   }, []);
+
+  // Emailed "confirm your new email" link: /#confirmEmail=<token>. Read once
+  // during the first render (before the URL is tidied) and removed from the
+  // address bar at once; the fragment is never sent to servers or in Referer
+  // headers. Works signed in or out (the token itself is the proof).
+  const [emailConfirmToken] = useState(() => {
+    try {
+      const token = new URLSearchParams(window.location.hash.replace(/^#/, '')).get('confirmEmail');
+      if (!token) return null;
+      window.history.replaceState({}, '', window.location.pathname);
+      return token;
+    } catch {
+      return null;
+    }
+  });
 
   // Service worker: offer the new version instead of reloading mid-task.
   useEffect(() => {
@@ -115,6 +132,7 @@ export default function App() {
       if (usersData.logoRegistry) setLogoRegistry(usersData.logoRegistry);
       setRecruiterShortlists(usersData.recruiterShortlists || {});
       setAccessRequests(usersData.accessRequests || []);
+      setDataRevision(usersData.revision || 0);
     }
   }, []);
 
@@ -128,6 +146,8 @@ export default function App() {
       const [statusData, usersData] = await Promise.all([statusRes.json(), usersRes.json()]);
       applyData(usersData, statusData);
       cacheIssuerDid(statusData.issuerDidDocument);
+      // Institution public keys, cached so Offline QR codes can be checked without a connection.
+      refreshKeyRegistry();
       if (getToken()) {
         if (usersData.me) {
           setCurrentUser((prev) => {
@@ -155,6 +175,19 @@ export default function App() {
     fetchAllData();
   }, [applyData, fetchAllData]);
 
+  // Confirms an emailed email-change link (see emailConfirmToken above).
+  useEffect(() => {
+    if (!emailConfirmToken) return;
+    apiJson('/api/auth/email-change/confirm', { method: 'POST', body: { token: emailConfirmToken } })
+      .then((data) => {
+        showToast(data.message, { duration: 6000 });
+        if (getToken()) fetchAllData();
+      })
+      .catch((err) => showToast(err.message, { tone: 'warn', duration: 8000 }));
+    // Runs once for the link the page was opened with.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [emailConfirmToken]);
+
   // Realtime: server-sent change events, with a slow poll as a safety net.
   const refetchTimer = useRef(null);
   useEffect(() => {
@@ -163,11 +196,26 @@ export default function App() {
       refetchTimer.current = setTimeout(fetchAllData, 250);
     };
     let source;
-    if (typeof EventSource !== 'undefined') {
+    const openStream = () => {
+      if (typeof EventSource === 'undefined' || source) return;
       source = new EventSource('/api/events');
       source.addEventListener('change', scheduleRefetch);
       source.addEventListener('hello', scheduleRefetch);
-    }
+    };
+    // Stage 14: a page that is left (or kept in the back/forward cache) closes
+    // its stream, so old pages can't hold the browser's few connections to the
+    // server open and stall new requests; it reopens when the page comes back.
+    const closeStream = () => {
+      source?.close();
+      source = null;
+    };
+    const onPageShow = (e) => {
+      if (e.persisted) {
+        openStream();
+        scheduleRefetch();
+      }
+    };
+    openStream();
     const poll = setInterval(fetchAllData, 30000);
     const goOnline = () => {
       setOnline(true);
@@ -177,8 +225,12 @@ export default function App() {
     window.addEventListener('focus', scheduleRefetch);
     window.addEventListener('online', goOnline);
     window.addEventListener('offline', goOffline);
+    window.addEventListener('pagehide', closeStream);
+    window.addEventListener('pageshow', onPageShow);
     return () => {
-      source?.close();
+      window.removeEventListener('pagehide', closeStream);
+      window.removeEventListener('pageshow', onPageShow);
+      closeStream();
       clearInterval(poll);
       clearTimeout(refetchTimer.current);
       window.removeEventListener('focus', scheduleRefetch);
@@ -232,6 +284,9 @@ export default function App() {
     currentUser && act(`/api/users/${currentUser.id}/talent-visibility`, { method: 'PATCH', body: { visibleInTalentSearch: visible } });
   const handleRevokeCredential = (credId) => act(`/api/credentials/${credId}/revoke`, { method: 'POST', body: { reason: 'Revoked by the registrar.' } });
   const handleDeleteCredential = (credId) => act(`/api/credentials/${credId}`, { method: 'DELETE' });
+  // A registrar's review decision (approve / reject with a reason) on a draft
+  // their institution reviews, as the student's institution or the organiser.
+  const handleReviewDecision = (credId, decision, reason) => act(`/api/credentials/${credId}/review`, { method: 'POST', body: { decision, reason } });
   const handleApproveMint = (credId) => act(`/api/credentials/${credId}/approve-mint`, { method: 'POST', body: {} });
   const handleChangeState = (credId, state) => act(`/api/credentials/${credId}/state`, { method: 'PATCH', body: { state } });
 
@@ -343,7 +398,7 @@ export default function App() {
         <div className="bg-amber-500/15 text-amber-900 dark:text-amber-200 text-xs font-medium px-4 py-2 flex items-center justify-center gap-2 border-b border-amber-500/30">
           <WifiOff className="w-3.5 h-3.5 shrink-0" />
           <span>
-            Can’t reach the TrustTrace server — showing your last saved data. Uploading, issuing and live revocation checks need a connection; Offline QR codes can still be checked.
+            Can’t reach the TrustTrace server — showing your last saved data. Uploading, issuing and verifying QR codes need a connection.
           </span>
         </div>
       )}
@@ -362,6 +417,7 @@ export default function App() {
             onTogglePrivacy={handleTogglePrivacy}
             onToggleTalentVisibility={handleToggleTalentVisibility}
             onDeleteCredential={handleDeleteCredential}
+            onNotify={showToast}
           />
         )}
 
@@ -378,6 +434,17 @@ export default function App() {
           />
         )}
 
+        {currentUser.role === 'operator' && (
+          <OperatorPortal
+            operator={currentUser}
+            refreshSignal={dataRevision}
+            onReviewAccess={(userId, decision, note) =>
+              act(`/api/admin/access-requests/${userId}/decision`, { method: 'POST', body: { decision, note } })
+            }
+            onNotify={showToast}
+          />
+        )}
+
         {currentUser.role === 'admin' && (
           <AdminPortal
             adminUser={currentUser}
@@ -390,6 +457,7 @@ export default function App() {
             dbStatus={dbStatus}
             isDark={isDark}
             onApproveMint={handleApproveMint}
+            onReviewDecision={handleReviewDecision}
             onChangeState={handleChangeState}
             onRevokeCredential={handleRevokeCredential}
             onDeleteCredential={handleDeleteCredential}

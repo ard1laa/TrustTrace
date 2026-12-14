@@ -28,7 +28,8 @@ export default function Navbar({
   const roleBadge = {
     student: { label: 'Student Wallet', route: '/student', icon: Wallet },
     recruiter: { label: 'Recruiter Portal', route: '/recruiter', icon: ScanLine },
-    admin: { label: 'University Admin', route: '/admin', icon: Building2 }
+    admin: { label: 'University Admin', route: '/admin', icon: Building2 },
+    operator: { label: 'Platform Operator', route: '/operator', icon: Building2 }
   }[role] || { label: 'Student Wallet', route: '/student', icon: Wallet };
 
   const RoleIcon = roleBadge.icon;

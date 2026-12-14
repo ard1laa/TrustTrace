@@ -6,6 +6,7 @@ import '../services/api_service.dart';
 import '../services/verification_service.dart';
 import '../theme/trusttrace_theme.dart';
 import '../widgets/common.dart';
+import '../widgets/original_viewer.dart';
 import '../widgets/verification_result_view.dart';
 
 class QrVerifierScreen extends StatefulWidget {
@@ -32,19 +33,82 @@ class _QrVerifierScreenState extends State<QrVerifierScreen> {
   String _fieldFilter = 'ALL';
   double _minScore = 0;
 
+  // Talent search runs on the server, which only returns students who opted in.
+  List<Map<String, dynamic>> _searchResults = [];
+  Timer? _searchDebounce;
+  // The server only sends this recruiter's shortlisted students; candidates
+  // reached through a scan or a search are remembered here.
+  final Map<String, Map<String, dynamic>> _known = {};
+  // Credentials from talent search (the shortlist's come with the dashboard).
+  // Only these authorised recruiter views say whether a student shares an
+  // original file; QR verification never does.
+  final Map<String, Map<String, dynamic>> _searchCredentials = {};
+
+  List<Map<String, dynamic>> _sharedOriginalsOf(String? holderId) => {
+        for (final c in _searchCredentials.values) '${c['id']}': c,
+        for (final c in widget.credentials) '${c['id']}': c,
+      }.values.where((c) => holderId != null && c['studentUserId'] == holderId && hasViewableOriginal(c)).toList();
+
+  Future<void> _openSharedOriginal(List<Map<String, dynamic>> shared) async {
+    if (shared.length == 1) return showOriginalViewer(context, shared.first);
+    final picked = await showModalBottomSheet<Map<String, dynamic>>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          for (final c in shared)
+            ListTile(
+              leading: const Icon(Icons.description_outlined),
+              title: Text('${c['achievementTitle'] ?? 'Certificate'}', maxLines: 1, overflow: TextOverflow.ellipsis),
+              onTap: () => Navigator.pop(ctx, c),
+            ),
+        ]),
+      ),
+    );
+    if (picked != null && mounted) await showOriginalViewer(context, picked);
+  }
+
   String get _recruiterId => '${widget.recruiter['id']}';
+
+  List<Map<String, dynamic>> get _knownStudents => {
+        for (final s in _known.values) '${s['id']}': s,
+        for (final s in widget.students) '${s['id']}': s,
+      }.values.toList();
 
   @override
   void initState() {
     super.initState();
     _loadShortlist();
+    _runSearch();
   }
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
     _lookup.dispose();
     _query.dispose();
     super.dispose();
+  }
+
+  void _scheduleSearch() {
+    _searchDebounce?.cancel();
+    _searchDebounce = Timer(const Duration(milliseconds: 300), _runSearch);
+  }
+
+  Future<void> _runSearch() async {
+    if (widget.offline) return;
+    final res = await ApiService.recruiterSearch(q: _query.text.trim(), field: _fieldFilter, minScore: _minScore.round());
+    if (!mounted || !res.ok) return;
+    final students = ApiService.listOf(res.data['students']);
+    setState(() {
+      _searchResults = students;
+      for (final c in ApiService.listOf(res.data['credentials'])) {
+        _searchCredentials['${c['id']}'] = c;
+      }
+      for (final s in students) {
+        _known['${s['id']}'] = s;
+      }
+    });
   }
 
   Future<void> _loadShortlist() async {
@@ -87,6 +151,8 @@ class _QrVerifierScreenState extends State<QrVerifierScreen> {
     setState(() {
       _verifying = false;
       _outcome = outcome.error == null ? outcome : null;
+      final holderId = outcome.holder['id'];
+      if (outcome.error == null && holderId != null) _known['$holderId'] = outcome.holder;
     });
     if (outcome.error != null) showToast(context, outcome.error!, error: true);
   }
@@ -160,6 +226,7 @@ class _QrVerifierScreenState extends State<QrVerifierScreen> {
 
   Widget _verifyTab() {
     final holderId = _outcome?.holder['id']?.toString();
+    final sharedOriginals = _sharedOriginalsOf(holderId);
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       SectionCard(
         title: 'Verify a candidate',
@@ -226,6 +293,12 @@ class _QrVerifierScreenState extends State<QrVerifierScreen> {
           actions: [
             if (!_outcome!.offline && holderId != null && !_shortlist.any((e) => e['studentUserId'] == holderId))
               FilledButton.icon(onPressed: () => _saveToShortlist(holderId), icon: const Icon(Icons.bookmark_add_outlined, size: 18), label: const Text('Save')),
+            if (!_outcome!.offline && sharedOriginals.isNotEmpty)
+              OutlinedButton.icon(
+                onPressed: () => _openSharedOriginal(sharedOriginals),
+                icon: const Icon(Icons.description_outlined, size: 18),
+                label: Text(sharedOriginals.length == 1 ? 'Original' : 'Originals (${sharedOriginals.length})'),
+              ),
             OutlinedButton.icon(onPressed: () => setState(() => _outcome = null), icon: const Icon(Icons.close, size: 18), label: const Text('Clear')),
           ],
         ),
@@ -249,13 +322,14 @@ class _QrVerifierScreenState extends State<QrVerifierScreen> {
       subtitle: Text(subtitle ?? [field.label, if ('${stu['university'] ?? ''}'.isNotEmpty) stu['university']].join(' · '),
           maxLines: 1, overflow: TextOverflow.ellipsis),
       trailing: trailing,
-      onTap: () => _verify('${stu['did']}'),
+      // Recruiters don't receive DIDs (Stage 5): a candidate is opened by account id.
+      onTap: () => _verify('${stu['id']}'),
     );
   }
 
   Widget _shortlistTab() {
     final entries = _shortlist
-        .map((e) => (e, widget.students.where((s) => s['id'] == e['studentUserId']).firstOrNull))
+        .map((e) => (e, _knownStudents.where((s) => s['id'] == e['studentUserId']).firstOrNull))
         .where((pair) => pair.$2 != null)
         .toList();
     return SectionCard(
@@ -283,28 +357,14 @@ class _QrVerifierScreenState extends State<QrVerifierScreen> {
   }
 
   Widget _searchTab() {
-    final q = _query.text.trim().toLowerCase();
-    final results = widget.students.where((stu) {
-      if (stu['visibleInTalentSearch'] == false) return false;
-      final field = SkillTaxonomy.forUser(stu);
-      if (_fieldFilter != 'ALL' && field.familyId != _fieldFilter) return false;
-      if (q.isNotEmpty && !'${stu['name']} ${stu['university']} ${field.label} ${stu['studentId']}'.toLowerCase().contains(q)) return false;
-      final creds = widget.credentials.where((c) => c['studentUserId'] == stu['id'] && c['state'] == 'Locked' && c['isPublic'] != false).toList();
-      if (_minScore > 0) {
-        if (creds.isEmpty) return false;
-        final avg = creds.map((c) => num.tryParse('${c['masteryScore']}') ?? 0).reduce((a, b) => a + b) / creds.length;
-        if (avg < _minScore) return false;
-      }
-      return true;
-    }).toList();
-
+    final results = _searchResults;
     return SectionCard(
       title: 'Talent search',
       icon: Icons.search,
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         TextField(
           controller: _query,
-          onChanged: (_) => setState(() {}),
+          onChanged: (_) => _scheduleSearch(),
           decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'Name, university or field', border: OutlineInputBorder(), isDense: true),
         ),
         const SizedBox(height: 10),
@@ -316,7 +376,10 @@ class _QrVerifierScreenState extends State<QrVerifierScreen> {
             const DropdownMenuItem(value: 'ALL', child: Text('All fields')),
             ...SkillTaxonomy.families.map((f) => DropdownMenuItem(value: f.id, child: Text(f.label, overflow: TextOverflow.ellipsis))),
           ],
-          onChanged: (v) => setState(() => _fieldFilter = v ?? 'ALL'),
+          onChanged: (v) {
+            setState(() => _fieldFilter = v ?? 'ALL');
+            _runSearch();
+          },
         ),
         const SizedBox(height: 6),
         Row(children: [
@@ -329,6 +392,7 @@ class _QrVerifierScreenState extends State<QrVerifierScreen> {
               divisions: 10,
               label: _minScore == 0 ? 'Any' : '${_minScore.round()}%',
               onChanged: (v) => setState(() => _minScore = v),
+              onChangeEnd: (_) => _runSearch(),
             ),
           ),
           SizedBox(width: 40, child: Text(_minScore == 0 ? 'Any' : '${_minScore.round()}%', textAlign: TextAlign.end, style: const TextStyle(fontWeight: FontWeight.w700))),

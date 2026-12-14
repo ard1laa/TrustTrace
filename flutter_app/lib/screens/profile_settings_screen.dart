@@ -1,4 +1,3 @@
-import 'dart:io' show Platform;
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
@@ -24,7 +23,8 @@ class _ProfileSettingsScreenState extends State<ProfileSettingsScreen> {
   late final _headline = TextEditingController(text: '${widget.user['headline'] ?? ''}');
   late final _bio = TextEditingController(text: '${widget.user['bio'] ?? ''}');
   late final _location = TextEditingController(text: '${widget.user['location'] ?? ''}');
-  late final _university = TextEditingController(text: '${widget.user['university'] ?? ''}');
+  late final _university = TextEditingController(
+      text: '${widget.user['institutionName'] ?? ''}'.isNotEmpty ? '${widget.user['institutionName']}' : '${widget.user['university'] ?? ''}');
   late final _email = TextEditingController(text: '${widget.user['email'] ?? ''}');
   final _currentPw = TextEditingController();
   final _newPw = TextEditingController();
@@ -41,11 +41,63 @@ class _ProfileSettingsScreenState extends State<ProfileSettingsScreen> {
   }
 
   Future<void> _link(String provider) async {
-    final r = provider == 'google' ? await SocialAuth.google(_providers) : await SocialAuth.apple();
+    // Linking needs the account's current password as well as the Google sign-in.
+    if (_currentPw.text.isEmpty) return showToast(context, 'Enter your current password above to link Google.', error: true);
+    final r = await SocialAuth.google(_providers);
     if (!mounted) return;
     if (r.error != null) return showToast(context, r.error!, error: true);
     if (r.token == null) return;
-    await _call('link-$provider', () => ApiService.linkProvider(provider, r.token!), 'Linked.');
+    await _call('link-$provider', () => ApiService.linkProvider(provider, r.token!, currentPassword: _currentPw.text), 'Linked.');
+    _currentPw.clear();
+  }
+
+  // Unlinking needs the current password (an account without one can't unlink
+  // its only sign-in method; the server says so).
+  Future<void> _unlink(String provider) async {
+    if (_hasPassword && _currentPw.text.isEmpty) {
+      return showToast(context, 'Enter your current password above to unlink Google.', error: true);
+    }
+    await _call('unlink-$provider', () => ApiService.unlinkProvider(provider, currentPassword: _hasPassword ? _currentPw.text : null), 'Unlinked.');
+    _currentPw.clear();
+  }
+
+  /// A fresh Google sign-in, for accounts without a password (re-authentication).
+  Future<String?> _googleProof() async {
+    final r = await SocialAuth.google(_providers);
+    if (!mounted) return null;
+    if (r.error != null) {
+      showToast(context, r.error!, error: true);
+      return null;
+    }
+    return r.token;
+  }
+
+  Future<void> _requestEmailChange() async {
+    final email = _email.text.trim();
+    String? idToken;
+    if (!_hasPassword) {
+      idToken = await _googleProof();
+      if (idToken == null) return;
+    }
+    await _call(
+        'email',
+        () => ApiService.requestEmailChange(email, currentPassword: _hasPassword ? _currentPw.text : null, idToken: idToken),
+        'Check your new inbox for a confirmation link.');
+    if (!mounted) return;
+    _currentPw.clear();
+    _email.text = '${widget.user['email'] ?? ''}';
+    setState(() {});
+  }
+
+  Future<void> _setOrChangePassword() async {
+    String? idToken;
+    if (!_hasPassword) {
+      idToken = await _googleProof();
+      if (idToken == null) return;
+    }
+    await _call('password', () => ApiService.changePassword(_currentPw.text, _newPw.text, idToken: idToken), 'Password updated.');
+    _currentPw.clear();
+    _newPw.clear();
   }
 
   bool get _isStudent => widget.user['role'] == 'student';
@@ -102,8 +154,8 @@ class _ProfileSettingsScreenState extends State<ProfileSettingsScreen> {
     }
   }
 
-  InputDecoration _dec(String label, {String? hint}) =>
-      InputDecoration(labelText: label, hintText: hint, border: const OutlineInputBorder(), isDense: true);
+  InputDecoration _dec(String label, {String? hint, String? helper}) =>
+      InputDecoration(labelText: label, hintText: hint, helperText: helper, helperMaxLines: 2, border: const OutlineInputBorder(), isDense: true);
 
   @override
   Widget build(BuildContext context) {
@@ -163,7 +215,12 @@ class _ProfileSettingsScreenState extends State<ProfileSettingsScreen> {
               const SizedBox(height: 12),
               FieldDropdown(value: _field, onChanged: (v) => setState(() => _field = v)),
               const SizedBox(height: 10),
-              TextField(controller: _university, decoration: _dec('University')),
+              TextField(
+                controller: _university,
+                readOnly: true,
+                enabled: false,
+                decoration: _dec('University', helper: 'Your institution comes from the TrustTrace registry. Change it in Settings on the website.'),
+              ),
             ],
             const SizedBox(height: 14),
             FilledButton(
@@ -177,7 +234,6 @@ class _ProfileSettingsScreenState extends State<ProfileSettingsScreen> {
                           'bio': _bio.text.trim(),
                           'location': _location.text.trim(),
                           if (_isStudent) 'fieldOfStudy': _field,
-                          if (_isStudent) 'university': _university.text.trim(),
                         }),
                         'Profile saved.',
                       ),
@@ -192,7 +248,23 @@ class _ProfileSettingsScreenState extends State<ProfileSettingsScreen> {
           title: 'Sign-in & security',
           icon: Icons.shield_outlined,
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            TextField(controller: _email, keyboardType: TextInputType.emailAddress, autocorrect: false, onChanged: (_) => setState(() {}), decoration: _dec('Email')),
+            TextField(
+                controller: _email,
+                keyboardType: TextInputType.emailAddress,
+                autocorrect: false,
+                onChanged: (_) => setState(() {}),
+                decoration: _dec('Email',
+                    helper: '${user['pendingEmail'] ?? ''}'.isNotEmpty
+                        ? 'Waiting for confirmation of ${user['pendingEmail']}. Open the link we emailed to it — until then you keep signing in with ${user['email']}.'
+                        : (!_hasPassword && emailChanged ? 'You will confirm with Google, then we email a link to the new address.' : null))),
+            if ('${user['pendingEmail'] ?? ''}'.isNotEmpty)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  onPressed: _busy.isNotEmpty ? null : () => _call('email-cancel', ApiService.cancelEmailChange, 'Email change cancelled.'),
+                  child: const Text('Cancel email change'),
+                ),
+              ),
             if (_hasPassword) ...[
               const SizedBox(height: 10),
               TextField(controller: _currentPw, obscureText: true, decoration: _dec('Current password', hint: emailChanged ? 'Required to change your email' : null)),
@@ -202,19 +274,11 @@ class _ProfileSettingsScreenState extends State<ProfileSettingsScreen> {
             const SizedBox(height: 12),
             Wrap(spacing: 8, runSpacing: 8, children: [
               OutlinedButton(
-                onPressed: !emailChanged || _busy.isNotEmpty
-                    ? null
-                    : () => _call('email', () => ApiService.updateProfile({'email': _email.text.trim(), 'currentPassword': _currentPw.text}), 'Email updated.'),
+                onPressed: !emailChanged || _busy.isNotEmpty ? null : _requestEmailChange,
                 child: const Text('Update email'),
               ),
               OutlinedButton(
-                onPressed: _busy.isNotEmpty
-                    ? null
-                    : () async {
-                        await _call('password', () => ApiService.changePassword(_currentPw.text, _newPw.text), 'Password updated.');
-                        _currentPw.clear();
-                        _newPw.clear();
-                      },
+                onPressed: _busy.isNotEmpty ? null : _setOrChangePassword,
                 child: Text(_hasPassword ? 'Change password' : 'Set password'),
               ),
             ]),
@@ -226,18 +290,18 @@ class _ProfileSettingsScreenState extends State<ProfileSettingsScreen> {
               for (final p in (user['linkedProviders'] as List? ?? const []))
                 InputChip(
                   label: Text('$p'[0].toUpperCase() + '$p'.substring(1)),
-                  onDeleted: _busy.isNotEmpty ? null : () => _call('unlink-$p', () => ApiService.unlinkProvider('$p'), 'Unlinked.'),
+                  onDeleted: _busy.isNotEmpty ? null : () => _unlink('$p'),
                   deleteButtonTooltipMessage: 'Unlink',
                 ),
             ]),
             const SizedBox(height: 8),
             Wrap(spacing: 8, runSpacing: 8, children: [
-              for (final p in ['google', if (Platform.isIOS || Platform.isMacOS) 'apple'])
+              for (final p in ['google'])
                 if (_providers[p]?['enabled'] == true && !(user['linkedProviders'] as List? ?? const []).contains(p))
                   OutlinedButton.icon(
                     onPressed: _busy.isNotEmpty ? null : () => _link(p),
-                    icon: Icon(p == 'google' ? Icons.g_mobiledata_rounded : Icons.apple, size: 22),
-                    label: Text('Link ${p == 'google' ? 'Google' : 'Apple'}'),
+                    icon: const Icon(Icons.g_mobiledata_rounded, size: 22),
+                    label: const Text('Link Google'),
                   ),
             ]),
           ]),
@@ -248,7 +312,6 @@ class _ProfileSettingsScreenState extends State<ProfileSettingsScreen> {
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             CopyableCryptoRow(label: 'DID', value: '${user['did'] ?? ''}'),
             CopyableCryptoRow(label: 'Wallet', value: '${user['walletAddress'] ?? ''}'),
-            if ('${user['seedPhrase'] ?? ''}'.isNotEmpty) CopyableCryptoRow(label: 'Recovery', value: '${user['seedPhrase']}'),
           ]),
         ),
         SectionCard(

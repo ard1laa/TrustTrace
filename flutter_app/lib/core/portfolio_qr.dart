@@ -1,60 +1,23 @@
-// "TT1" portfolio QR payload — same format as src/lib/portfolioQr.js.
-// <origin>/verify?did=<did>#tt1=<base64url(json)>
+// The two TrustTrace QR codes — same formats as src/lib/portfolioQr.js.
+//
+// "Quick scan": <origin>/v/<code> — a short link any phone camera opens in the
+// browser; the page fetches the shared credentials and checks them live.
+// "Offline QR": <origin>/verify#tt2=<base64url(JSON)> — the signed Credential
+// v2 data itself (no name, student ID, email or file), checked on the scanning
+// device; live status is added when it is online. The fragment is never sent
+// to a server.
 import 'dart:convert';
 import 'dart:typed_data';
-import 'p256.dart';
 
-const maxQrCredentials = 4;
+import 'credential_v2.dart';
+
+/// Keeps the code readable by a phone camera from a screen (same as the website).
+const offlineQrMaxUrl = 1600;
 
 String _b64url(List<int> bytes) => base64Url.encode(bytes).replaceAll('=', '');
 Uint8List _b64urlDecode(String s) => base64Url.decode(base64Url.normalize(s));
 
-List<int> _hex32(String hex) {
-  final clean = hex.replaceFirst('0x', '').padLeft(64, '0');
-  return [for (var i = 0; i < 64; i += 2) int.parse(clean.substring(i, i + 2), radix: 16)];
-}
-
-String _toHex(List<int> bytes) => bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
-
-Map<String, dynamic> buildPortfolioPayload(Map<String, dynamic> holder, List<Map<String, dynamic>> credentials) {
-  final eligible = credentials
-      .where((c) => c['isPublic'] != false && c['state'] == 'Locked' && c['verifiableCredential'] is Map)
-      .toList()
-    ..sort((a, b) => '${b['issuanceDate']}'.compareTo('${a['issuanceDate']}'));
-
-  return {
-    'v': 1,
-    'h': {
-      'd': holder['did'],
-      'n': holder['name'],
-      's': holder['studentId'] ?? '',
-      'f': holder['fieldOfStudy'] ?? '',
-      'u': holder['university'] ?? '',
-    },
-    'c': eligible.take(maxQrCredentials).map((cred) {
-      final vc = Map<String, dynamic>.from(cred['verifiableCredential'] as Map);
-      final subj = Map<String, dynamic>.from(vc['credentialSubject'] as Map);
-      final proof = vc['proof'] as Map;
-      final entry = <String, dynamic>{
-        'i': cred['id'],
-        't': subj['achievementTitle'],
-        'o': subj['issuingOrganization'],
-        'dt': vc['issuanceDate'],
-        'cd': subj['competencyDomain'],
-        'l': subj['attainedLevel'],
-        'm': subj['masteryScore'],
-        'g': _b64url([..._hex32('${proof['r']}'), ..._hex32('${proof['s']}')]),
-      };
-      if (subj['name'] != holder['name']) entry['n'] = subj['name'];
-      if ((subj['studentId'] ?? '') != (holder['studentId'] ?? '')) entry['s'] = subj['studentId'] ?? '';
-      return entry;
-    }).toList(),
-    'x': DateTime.now().toUtc().toIso8601String(),
-  };
-}
-
-/// Default QR: a short link (<origin>/v/<code>) — sparse and quick to scan.
-/// The scanner fetches the signed credentials and verifies them locally.
+/// Quick scan link.
 String shareLink(String origin, String code) => '$origin/v/$code';
 
 String? extractShareCode(String text) {
@@ -62,71 +25,64 @@ String? extractShareCode(String text) {
   return m?.group(1)?.toLowerCase();
 }
 
-/// Offline QR: the signed claims themselves, verifiable with no connection.
-String encodePortfolioUrl(Map<String, dynamic> payload, String origin) {
-  final did = Uri.encodeComponent(payload['h']['d'].toString());
-  return '$origin/verify?did=$did#tt1=${_b64url(utf8.encode(jsonEncode(payload)))}';
+/// Credentials that can go into an Offline QR: issued, shared, Credential v2.
+List<Map<String, dynamic>> offlineEligible(List<Map<String, dynamic>> credentials) => credentials
+    .where((c) => c['isPublic'] != false && c['state'] == 'Locked' && c['supersededBy'] == null && isCredentialV2(c['verifiableCredential']))
+    .toList()
+  ..sort((a, b) => '${b['issuanceDate']}'.compareTo('${a['issuanceDate']}'));
+
+class OfflineQr {
+  final String url;
+  final int count;
+  final int total;
+  const OfflineQr(this.url, this.count, this.total);
 }
 
-Map<String, dynamic>? decodePortfolioText(String text) {
-  final match = RegExp(r'[#&?]tt1=([A-Za-z0-9_-]+)').firstMatch(text);
+String _offlineUrl(List<Map<String, dynamic>> compact, String origin) =>
+    '$origin/verify#tt2=${_b64url(utf8.encode(jsonEncode({'v': 2, 'x': DateTime.now().toUtc().toIso8601String(), 'c': compact})))}';
+
+/// The Offline QR link for the given credentials (most recent first), keeping
+/// as many as fit a phone-scannable code.
+OfflineQr buildOfflineQr(List<Map<String, dynamic>> credentials, String origin) {
+  final eligible = offlineEligible(credentials);
+  final chosen = <Map<String, dynamic>>[];
+  var url = '';
+  for (final cred in eligible) {
+    final next = [...chosen, compactCredentialV2(cred['verifiableCredential'] as Map)];
+    final candidate = _offlineUrl(next, origin);
+    if (chosen.isNotEmpty && candidate.length > offlineQrMaxUrl) break;
+    chosen
+      ..clear()
+      ..addAll(next);
+    url = candidate;
+  }
+  return OfflineQr(url, chosen.length, eligible.length);
+}
+
+/// The Offline QR payload in a scanned text, or null.
+Map<String, dynamic>? decodeOfflineQr(String text) {
+  final match = RegExp(r'[#&]tt2=([A-Za-z0-9_-]+)').firstMatch(text);
   if (match == null) return null;
   try {
     final payload = jsonDecode(utf8.decode(_b64urlDecode(match.group(1)!)));
-    if (payload is Map && payload['v'] == 1 && payload['h'] is Map && payload['c'] is List) {
+    if (payload is Map && payload['v'] == 2 && payload['c'] is List && (payload['c'] as List).isNotEmpty && (payload['c'] as List).length <= 10) {
       return Map<String, dynamic>.from(payload);
     }
   } catch (_) {}
   return null;
 }
 
-class PortfolioVerification {
-  final Map<String, dynamic> holder;
-  final List<Map<String, dynamic>> credentials;
-  const PortfolioVerification(this.holder, this.credentials);
-  bool get allValid => credentials.isNotEmpty && credentials.every((c) => c['signatureValid'] == true);
-}
+/// The retired first-generation offline QR (#tt1=, carried personal details).
+bool isRetiredOfflineQr(String text) => RegExp(r'[#&?]tt1=').hasMatch(text);
 
-PortfolioVerification verifyPortfolioPayload(Map<String, dynamic> payload, EcPoint? key) {
-  final h = Map<String, dynamic>.from(payload['h'] as Map);
-  final creds = (payload['c'] as List).map((raw) {
-    final c = Map<String, dynamic>.from(raw as Map);
-    final sig = _b64urlDecode(c['g'].toString());
-    final check = verifyCredentialSignature(
-      issuanceDate: c['dt'].toString(),
-      subject: {
-        'id': h['d'],
-        'name': c['n'] ?? h['n'],
-        'studentId': c['s'] ?? h['s'],
-        'achievementTitle': c['t'],
-        'issuingOrganization': c['o'],
-        'competencyDomain': c['cd'],
-        'attainedLevel': c['l'],
-        'masteryScore': c['m'],
-      },
-      rHex: _toHex(sig.sublist(0, 32)),
-      sHex: _toHex(sig.sublist(32, 64)),
-      publicKey: key,
-    );
-    return <String, dynamic>{
-      'id': c['i'],
-      'achievementTitle': c['t'],
-      'issuingOrganization': c['o'],
-      'issuanceDate': c['dt'],
-      'competencyDomain': c['cd'],
-      'attainedLevel': c['l'],
-      'masteryScore': c['m'],
-      'state': 'Locked',
-      'isPublic': true,
-      'credentialHash': check.hash,
-      'signatureValid': check.valid,
-    };
-  }).toList();
-  return PortfolioVerification({
-    'did': h['d'],
-    'name': h['n'],
-    'studentId': h['s'],
-    'fieldOfStudy': h['f'],
-    'university': h['u'],
-  }, creds);
+/// Base64url proof value → (r, s) hex, or null.
+(String, String)? signatureHex(String proofValue) {
+  try {
+    final bytes = _b64urlDecode(proofValue);
+    if (bytes.length != 64) return null;
+    String hex(List<int> b) => b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+    return (hex(bytes.sublist(0, 32)), hex(bytes.sublist(32)));
+  } catch (_) {
+    return null;
+  }
 }

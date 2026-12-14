@@ -61,7 +61,7 @@ void main() {
       testWidgets('verifier + offline result $tag', (t) async {
         await pump(t, size, theme, QrVerifierScreen(recruiter: recruiter, students: [student], credentials: creds, offline: true));
         final outcome = VerificationOutcome(
-          offline: true,
+          offlineQr: true,
           holder: student,
           credentials: creds.map((c) => {...c, 'signatureValid': verifyStoredCredential(c, key), 'revoked': false}).toList(),
         );

@@ -32,12 +32,16 @@ const EVENT_WORDS = [
   ['seminar', 2.5], ['webinar', 2.5], ['conference', 2.5], ['symposium', 2.5], ['summit', 2], ['forum', 1.5],
   ['colloquium', 2], ['convention', 2], ['festival', 1.5], ['expo', 1.5], ['carnival', 1.5], ['camp', 1.5],
   ['games', 1], ['week', 1], ['day', 0.5], ['series', 1], ['session', 1], ['talk', 1.5], ['lecture', 1.5],
-  ['debate', 2], ['moot', 2], ['quiz', 2], ['showcase', 1.5], ['exhibition', 1.5], ['jam', 1.5], ['marathon', 1.5]
+  ['debate', 2], ['moot', 2], ['quiz', 2], ['showcase', 1.5], ['exhibition', 1.5], ['jam', 1.5], ['marathon', 1.5],
+  // Malay
+  ['pertandingan', 2.5], ['kejohanan', 2.5], ['bengkel', 2.5], ['kursus', 1.5], ['latihan', 2],
+  ['persidangan', 2.5], ['simposium', 2.5], ['konvensyen', 2], ['ceramah', 1.5], ['karnival', 1.5],
+  ['debat', 2], ['kuiz', 2], ['pameran', 1.5], ['minggu', 1], ['hari', 0.5]
 ];
 
 // Phrases that introduce the event or programme name on most certificates.
 const EVENT_INTRO_RE =
-  /(?:for\s+(?:participating|taking\s+part|attending|completing|winning|achieving|being|his|her|their|outstanding|excellent|successfully)[^.]*?\b(?:in|at|of|the)\b|has\s+(?:successfully\s+)?(?:completed|participated\s+in|attended|finished)(?:\s+the(?:\s+(?:workshop|course|programme|program|seminar|training|bootcamp|webinar|event|following))?)?|in\s+recognition\s+of[^.]*?\b(?:in|at)\b|during\s+the|at\s+the)\s*$/i;
+  /(?:atas\s+(?:penyertaan|penglibatan|sumbangan|kejayaan)[^.]*?\b(?:dalam|di|sebagai)|sempena|kerana\s+(?:menyertai|memenangi|menghadiri)|for\s+(?:participating|taking\s+part|attending|completing|winning|achieving|being|his|her|their|outstanding|excellent|successfully)[^.]*?\b(?:in|at|of|the)\b|has\s+(?:successfully\s+)?(?:completed|participated\s+in|attended|finished)(?:\s+the(?:\s+(?:workshop|course|programme|program|seminar|training|bootcamp|webinar|event|following))?)?|in\s+recognition\s+of[^.]*?\b(?:in|at)\b|during\s+the|at\s+the)\s*$/i;
 
 // ---------------------------------------------------------------------------
 // Categories
@@ -50,6 +54,7 @@ const CATEGORY_KEYWORDS = {
     ['game jam', 5], ['hack day', 4], ['coding marathon', 4], ['hackfest', 5], ['devpost', 3]
   ],
   Competition: [
+    ['pertandingan', 4], ['kejohanan', 4], ['debat', 3], ['johan', 2.5], ['naib johan', 2.5], ['tempat pertama', 2.5],
     ['competition', 4], ['championship', 4], ['contest', 4], ['olympiad', 4], ['tournament', 4], ['challenge', 2],
     ['case competition', 4], ['pitching', 2.5], ['pitch competition', 4], ['debate', 3], ['moot', 3], ['quiz', 3],
     ['cup', 1.5], ['league', 1.5], ['finalist', 2.5], ['champion', 2.5], ['runner-up', 2.5], ['runner up', 2.5],
@@ -57,11 +62,13 @@ const CATEGORY_KEYWORDS = {
     ['grand prize', 2.5], ['judges', 1.5], ['awarded', 0.5]
   ],
   Workshop: [
+    ['bengkel', 6], ['kursus', 2], ['latihan', 3],
     ['workshop', 6], ['bootcamp', 4], ['boot camp', 4], ['masterclass', 4], ['master class', 4], ['hands-on', 3],
     ['training', 3], ['course', 2], ['short course', 3], ['tutorial', 2.5], ['clinic', 2.5], ['lab session', 3],
     ['certification programme', 2], ['certification program', 2], ['completion', 1.5], ['module', 1.5], ['skills', 0.5]
   ],
   Seminar: [
+    ['persidangan', 4.5], ['simposium', 4.5], ['ceramah', 2], ['wacana', 3],
     ['seminar', 6], ['webinar', 6], ['conference', 4.5], ['symposium', 4.5], ['summit', 3], ['colloquium', 4],
     ['forum', 3], ['talk', 2], ['public lecture', 4], ['lecture', 3], ['panel', 2], ['keynote', 3],
     ['convention', 3], ['sharing session', 4], ['town hall', 2], ['attendance', 1.5], ['attended', 1.5]
@@ -136,7 +143,8 @@ export function detectScoring(text) {
 // ---------------------------------------------------------------------------
 // Dates
 // ---------------------------------------------------------------------------
-const MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+// English and Malay month names (first three letters): Mac, Mei, Ogos, Oktober, Disember (Stage 16).
+const MONTHS = { jan: 1, feb: 2, mar: 3, mac: 3, apr: 4, may: 5, mei: 5, jun: 6, jul: 7, aug: 8, ogo: 8, sep: 9, oct: 10, okt: 10, nov: 11, dec: 12, dis: 12 };
 
 function isoDate(y, m, d) {
   if (y < 100) y += 2000;
@@ -168,6 +176,57 @@ function datesInLine(line) {
     out.push(a > 12 || b <= 12 ? isoDate(+m[3], b, a) : isoDate(+m[3], a, b));
   }
   return out.filter(Boolean);
+}
+
+// Date ranges on event certificates: "12-14 March 2025", "12 – 14 Mar 2025",
+// "12 to 14 March 2025", "March 12-14, 2025". Returns { start, end } ISO dates.
+export function dateRangesInLine(line) {
+  const out = [];
+  let m;
+  const dRange = /\b(\d{1,2})(?:st|nd|rd|th)?\s*(?:-|–|—|to|until|hingga|sehingga)\s*(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?,?\s+(\d{4})\b/gi;
+  while ((m = dRange.exec(line))) {
+    const mon = MONTHS[m[3].slice(0, 3).toLowerCase()];
+    const start = mon && isoDate(+m[4], mon, +m[1]);
+    const end = mon && isoDate(+m[4], mon, +m[2]);
+    if (start && end && end >= start) out.push({ start, end });
+  }
+  const mRange = /\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?\s*(?:-|–|—|to)\s*(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b/gi;
+  while ((m = mRange.exec(line))) {
+    const mon = MONTHS[m[1].slice(0, 3).toLowerCase()];
+    const start = mon && isoDate(+m[4], mon, +m[2]);
+    const end = mon && isoDate(+m[4], mon, +m[3]);
+    if (start && end && end >= start) out.push({ start, end });
+  }
+  return out;
+}
+
+const EVENT_DATE_LABEL = /\b(held|conducted|organi[sz]ed|took\s+place|event\s+date|date\s+of\s+(?:the\s+)?(?:event|programme|program|workshop|competition)|from|during|diadakan|berlangsung)\b/i;
+const ISSUE_DATE_LABEL = /\b(issued|date\s+of\s+issue|issue\s+date|dated|tarikh\s+dikeluarkan|awarded\s+on)\b|^\s*(?:date|tarikh)\s*[:.]/i;
+
+/**
+ * Issue date and event date, kept apart. A date is an event date when its
+ * line says so ("held on", "organised on", a range); an issue date when it
+ * is labelled as one. With a single unlabelled date, that date is reported as
+ * the issue date only — nothing is assumed about the event.
+ */
+export function extractDates(lines) {
+  let issue = null;
+  let event = null;
+  lines.forEach((line, i) => {
+    const text = cleanOcr(line.text);
+    const ranges = dateRangesInLine(text);
+    const dates = datesInLine(text);
+    if (!dates.length && !ranges.length) return;
+    const context = `${lines[i - 1]?.text || ''} ${text}`;
+    if (ranges.length && !event) event = { date: ranges[0].start, endDate: ranges[0].end, line };
+    else if (EVENT_DATE_LABEL.test(text) && !event) event = { date: dates[0], endDate: null, line };
+    if (ISSUE_DATE_LABEL.test(text) || (ISSUE_DATE_LABEL.test(context) && !EVENT_DATE_LABEL.test(text))) {
+      issue = { date: dates[dates.length - 1], line };
+    }
+  });
+  const fallback = extractDateLine(lines);
+  if (!issue && fallback.date && (!event || fallback.line !== event.line)) issue = { date: fallback.date, line: fallback.line };
+  return { issue, event };
 }
 
 export function extractDate(lines) {
@@ -324,6 +383,120 @@ export function titleFromFilename(fileName = '') {
     .trim();
   if (!base || base.length < 4 || /^(img|dsc|screenshot|whatsapp|pxl|image|photo|scan)\s*[\d\s]*$/i.test(base)) return '';
   return base.replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+// ---------------------------------------------------------------------------
+// Signatories, organiser, certificate number
+// ---------------------------------------------------------------------------
+const HONORIFICS = /^(?:(?:prof(?:essor)?|assoc(?:iate)?\.?\s*prof(?:essor)?|dr|ir|ts|ar|sr|dato'?|datuk|datin|tan\s+sri|puan\s+sri|tuan|puan|encik|cik|mr|mrs|ms|madam)\.?\s+)+/i;
+const DESIGNATION_RE = /\b(dean|deputy\s+dean|director|chair(?:man|person)?|president|vice[-\s]chancellor|rector|registrar|head\s+of\s+[a-z ]+|advis[eo]r|secretary|treasurer|coordinator|manager|ceo|lead|organi[sz]ing\s+chair|programme\s+director|program\s+director)\b/i;
+
+const stripHonorifics = (t) => String(t || '').replace(HONORIFICS, '').replace(/\s*,\s*$/, '').trim();
+
+/**
+ * Signatories: a designation line ("Dean, Faculty of Computing", "GDSC Lead")
+ * with the person's name on the line above or before a comma. A signature
+ * that is only an image leaves the name unreadable — reported as such.
+ */
+export function extractSignatories(lines) {
+  const out = [];
+  lines.forEach((line, i) => {
+    const t = line.text.trim();
+    if (t.length > 90 || !DESIGNATION_RE.test(t) || RECIPIENT_TRIGGER.test(t)) return;
+    let name = '';
+    let nameLine = null;
+    let designation = t;
+    const sameLine = t.match(/^([^,]{4,60}),\s*(.+)$/);
+    if (sameLine && looksLikePersonName(stripHonorifics(sameLine[1])) && !DESIGNATION_RE.test(sameLine[1])) {
+      name = sameLine[1].trim();
+      nameLine = line;
+      designation = sameLine[2].trim();
+    } else {
+      const prev = lines[i - 1];
+      if (prev && looksLikePersonName(stripHonorifics(prev.text)) && !DESIGNATION_RE.test(prev.text)) {
+        name = prev.text.trim();
+        nameLine = prev;
+      }
+    }
+    if (!out.some((s) => s.designation === designation)) out.push({ name, designation, nameReadable: Boolean(name), confidence: nameLine?.confidence ?? null });
+  });
+  return out.slice(0, 4);
+}
+
+// "Organised by …" / "Anjuran …": the event organiser, when printed explicitly.
+export function extractOrganiser(lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].text.trim();
+    const m = t.match(/\b(?:organi[sz]ed|hosted|presented|run)\s+by\s*:?\s*(.*)$|\b(?:anjuran|dianjurkan\s+oleh)\s*:?\s*(.*)$/i);
+    if (!m) continue;
+    const rest = (m[1] ?? m[2] ?? '').trim().replace(/[.,]$/, '');
+    if (rest.length >= 3) return { value: toTitleCase(rest), line: lines[i] };
+    const next = lines[i + 1]?.text.trim();
+    if (next && next.length >= 3 && next.length <= 100) return { value: toTitleCase(next), line: lines[i + 1] };
+    return { value: '', line: lines[i], unreadable: true };
+  }
+  return null;
+}
+
+// "Certificate No: UTM-2025-00123", "Credential ID ABC123", "Serial #…", "No. Sijil …"
+const CERT_NUMBER_LABEL = /\b(?:certificate|cert\.?|credential|serial|reference|ref\.?|verification|award|sijil)\s*(?:no\.?|number|num\.?|#|id|code)|\bno\.?\s+sijil\b/i;
+const CERT_NUMBER = /\b(?:certificate|cert\.?|credential|serial|reference|ref\.?|verification|award|sijil)\s*(?:no\.?|number|num\.?|#|id|code)\s*[:.#-]?\s*([A-Z0-9][A-Z0-9\-/.]{3,30}[A-Z0-9])|\bno\.?\s+sijil\s*[:.#-]?\s*([A-Z0-9][A-Z0-9\-/.]{3,30}[A-Z0-9])/i;
+export function extractCertificateNumber(lines) {
+  let labelled = null;
+  for (const l of lines) {
+    const m = l.text.match(CERT_NUMBER);
+    const value = m && (m[1] || m[2]);
+    if (value && /\d/.test(value)) return { value: value.toUpperCase(), line: l };
+    if (!labelled && CERT_NUMBER_LABEL.test(l.text)) labelled = l;
+  }
+  // A printed label with nothing legible after it: present but unreadable.
+  return labelled ? { value: '', line: labelled, unreadable: true } : null;
+}
+
+// ---------------------------------------------------------------------------
+// Structured fields. Each field says how it was obtained, so a registrar can
+// tell "not printed" from "printed but not readable", and nothing is invented:
+//   status: found | low_confidence | not_found | unreadable
+//   source: ocr | vision-model | filename | null
+// ---------------------------------------------------------------------------
+const LOW_CONFIDENCE = 0.6;
+function fieldOf(value, { line = null, source = 'ocr', unreadable = false, lowConfidence = false } = {}) {
+  const confidence = typeof line?.confidence === 'number' ? Math.round(line.confidence * 100) / 100 : null;
+  if (!value) return { value: '', status: unreadable ? 'unreadable' : 'not_found', confidence: null, source: null };
+  const low = lowConfidence || source !== 'ocr' || (confidence !== null && confidence < LOW_CONFIDENCE);
+  return { value, status: low ? 'low_confidence' : 'found', confidence, source };
+}
+
+export function extractFields(rawLines, parsed, { hints = {}, fileName = '', ocrAvailable = true } = {}) {
+  const lines = rawLines.map((l) => ({ ...l, text: cleanOcr(l.text) }));
+  if (!ocrAvailable) {
+    const none = { value: '', status: 'unreadable', confidence: null, source: null };
+    return {
+      title: parsed.title && !hints.title ? fieldOf(parsed.title, { source: 'filename' }) : { ...none },
+      recipient: { ...none }, issuer: { ...none }, organiser: { ...none }, eventName: { ...none },
+      issueDate: { ...none }, eventDate: { ...none }, certificateNumber: { ...none }, signatories: [],
+      note: 'No readable text was available, so no field could be read from the document.'
+    };
+  }
+  const findLine = (value) => (value ? lines.find((l) => l.text.toLowerCase().includes(String(value).toLowerCase().slice(0, 30))) : null);
+  const titleSource = hints.title && hints.title.length > 4 && parsed.title === hints.title ? 'vision-model' : parsed.title && parsed.title === titleFromFilename(fileName) && !findLine(parsed.title) ? 'filename' : 'ocr';
+  const recipientCue = lines.some((l) => RECIPIENT_TRIGGER.test(l.text) || /(certif(?:y|ies)\s+that|presented\s+to)\s*[:.,]?\s*$/i.test(l.text.trim()));
+  const recipientLine = parsed.recipient ? lines[parsed.recipient.lineIndex] : null;
+  const dates = extractDates(lines);
+  const dateLabelled = lines.some((l) => ISSUE_DATE_LABEL.test(l.text));
+  const organiser = extractOrganiser(lines);
+  const number = extractCertificateNumber(lines);
+  return {
+    title: fieldOf(parsed.title, { line: findLine(parsed.title), source: titleSource }),
+    recipient: fieldOf(parsed.recipient?.name || '', { line: recipientLine, unreadable: recipientCue }),
+    issuer: fieldOf(parsed.issuer, { line: findLine(parsed.issuer), source: hints.issuer && parsed.issuer === hints.issuer ? 'vision-model' : 'ocr' }),
+    organiser: organiser ? fieldOf(organiser.value, { line: organiser.line, unreadable: organiser.unreadable }) : fieldOf(''),
+    eventName: fieldOf(parsed.eventName, { line: findLine(parsed.eventName) }),
+    issueDate: dates.issue ? fieldOf(dates.issue.date, { line: dates.issue.line }) : hints.issuanceDate ? fieldOf(hints.issuanceDate, { source: 'vision-model' }) : fieldOf('', { unreadable: dateLabelled }),
+    eventDate: dates.event ? { ...fieldOf(dates.event.date, { line: dates.event.line }), endDate: dates.event.endDate || null } : fieldOf(''),
+    certificateNumber: number ? fieldOf(number.value, { line: number.line, unreadable: number.unreadable }) : fieldOf(''),
+    signatories: extractSignatories(lines)
+  };
 }
 
 // ---------------------------------------------------------------------------

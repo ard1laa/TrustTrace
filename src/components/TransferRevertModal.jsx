@@ -48,10 +48,10 @@ export default function TransferRevertModal({ isOpen, onClose, credential, onTra
             <Lock className="w-5 h-5 text-[#0A66C2] dark:text-[#58A6FF]" />
             <div>
               <h3 className="font-bold text-sm text-[#191919] dark:text-white">
-                ERC-5192 Soulbound Non-Transferability Test
+                Non-Transferability Demonstration (simulated)
               </h3>
               <p className="text-[11px] text-[#666666] dark:text-[#8B949E]">
-                Test <code className="font-mono">transferFrom(from, to, tokenId)</code> on Smart Contract
+                Simulates <code className="font-mono">transferFrom(from, to, tokenId)</code> — no transaction is sent
               </p>
             </div>
           </div>
@@ -116,7 +116,7 @@ export default function TransferRevertModal({ isOpen, onClose, credential, onTra
               <div className="flex items-center justify-between">
                 <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-red-300">
                   <ShieldAlert className="w-4 h-4 text-red-400" />
-                  EVM Transaction Reverted (ERC-5192 Enforced)
+                  Transfer Refused: credentials are non-transferable (simulated)
                 </span>
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-red-500/30 text-red-200">
                   locked(uint256) == true
@@ -134,7 +134,7 @@ export default function TransferRevertModal({ isOpen, onClose, credential, onTra
               <div className="flex items-start gap-2 text-[11px] text-emerald-300 bg-emerald-950/60 border border-emerald-700/50 p-2.5 rounded-lg">
                 <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
                 <span>
-                  <strong>Security Proof Verified:</strong> Because <code className="font-mono">TrustTraceSBT.sol</code> overrides <code className="font-mono">transferFrom</code> under EIP-5192, micro-credentials are permanently bound to the student&apos;s wallet and cannot be sold, traded, or stolen.
+                  <strong>Why this cannot succeed:</strong> credentials are not tradable tokens. <code className="font-mono">TrustTraceCredentialRegistry.sol</code> stores only a hash record bound to a pseudonymous reference and has no transfer function, so a credential cannot be sold, traded or moved to another person.
                 </span>
               </div>
             </div>

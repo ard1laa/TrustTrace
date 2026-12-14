@@ -21,7 +21,8 @@ function Row({ icon: Icon, title, children, done }) {
   );
 }
 
-// Shown to recruiter and university accounts until a registrar approves them.
+// Shown to recruiter and university accounts until they are approved: recruiters
+// by the TrustTrace Platform Operator, registrars by their institution.
 // Updates live: the app re-fetches on every server change event.
 export default function PendingVerificationScreen({ user, customLogoUrl, onUserUpdated, onLogout, onNotify }) {
   const input = useRef(null);
@@ -71,8 +72,8 @@ export default function PendingVerificationScreen({ user, customLogoUrl, onUserU
               <h1 className="text-xl font-bold tracking-tight">{rejected ? 'Verification not approved' : 'Verification in progress'}</h1>
               <p className="text-sm text-[#666666] dark:text-[#8B949E] mt-1">
                 {rejected
-                  ? 'A registrar could not confirm your role. Upload a clearer document to try again.'
-                  : `Hi ${firstName(user.name)} — a registrar is confirming your ${roleLabel} account. This page updates the moment you're approved.`}
+                  ? `${user.role === 'recruiter' ? 'The Platform Operator' : 'A registrar'} could not confirm your role. Upload a clearer document to try again.`
+                  : `Hi ${firstName(user.name)} — ${user.role === 'recruiter' ? 'the TrustTrace Platform Operator' : 'a registrar'} is confirming your ${roleLabel} account. This page updates the moment you're approved.`}
               </p>
             </div>
           </div>
@@ -92,7 +93,12 @@ export default function PendingVerificationScreen({ user, customLogoUrl, onUserU
             <Row icon={v.proof ? BadgeCheck : FileText} title="Proof document" done={Boolean(v.proof)}>
               {v.proof ? `${v.proof.fileName} · ${v.proof.sizeKB} KB` : 'Not uploaded'}
             </Row>
-            <Row icon={Clock} title="Registrar review" done={false}>
+            {user.pendingInstitutionRequest && (
+              <Row icon={Clock} title="Institution review" done={false}>
+                {`${user.pendingInstitutionRequest.name} · reviewed by the TrustTrace Platform Operator`}
+              </Row>
+            )}
+            <Row icon={Clock} title={user.pendingInstitutionRequest ? 'Role review' : user.role === 'recruiter' ? 'Platform Operator review' : 'Registrar review'} done={false}>
               {rejected ? 'Declined' : `Submitted ${new Date(v.submittedAt || user.createdAt).toLocaleDateString()}`}
             </Row>
           </ul>

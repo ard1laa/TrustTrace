@@ -23,6 +23,23 @@ class ApiResult {
           (timedOut ? ApiService.timeoutMessage : offline ? ApiService.offlineMessage : 'Something went wrong. Please try again.'));
 }
 
+/// Obsolete student "wallet" secrets (removed in Stage 5): never kept on the device.
+const walletSecretFields = ['privateKeyHex', 'seedPhrase', 'mnemonic', 'recoveryPhrase', 'walletPrivateKey', 'privateKey', 'seedBackup'];
+Map<String, dynamic> withoutWalletSecrets(Map<String, dynamic> user) => {
+      for (final e in user.entries)
+        if (!walletSecretFields.contains(e.key)) e.key: e.value,
+    };
+
+/// An original certificate file opened through the authorised API (Stage 4).
+class OriginalFileResult {
+  final Uint8List? bytes;
+  final Map<String, dynamic> original;
+  final String viewerRole;
+  final String? error;
+  const OriginalFileResult({this.bytes, this.original = const {}, this.viewerRole = '', this.error});
+  bool get ok => bytes != null && error == null;
+}
+
 /// Single client for the TrustTrace API shared with the web app.
 /// Reads fall back to the Hive cache; writes require a connection.
 class ApiService {
@@ -50,6 +67,7 @@ class ApiService {
   static const _kUser = 'session_user';
   static const _kDashboard = 'dashboard_cache';
   static const _kIssuerDid = 'issuer_did_document';
+  static const _kKeyRegistry = 'institution_key_registry';
   static const _kTheme = 'theme_mode';
   static const _kDevToken = 'developer_token';
 
@@ -57,6 +75,85 @@ class ApiService {
   static final ValueNotifier<String?> developerTokenNotifier = ValueNotifier<String?>(null);
 
   static String get webOrigin => apiBaseUrl.replaceFirst(RegExp(r'/api/?$'), '');
+
+  // ---------------------------------------------------------------------------
+  // Booth mode (exhibition demo): the server reports its current Wi-Fi
+  // addresses (GET /api/network). QR codes use the IP link (opens on every
+  // phone), and when the Mac changes network the app tries the other known
+  // addresses by itself (its Bonjour name, e.g. http://my-mac.local:3101,
+  // stays the same everywhere). Only addresses the server itself reported, or
+  // the build's default, are ever tried.
+  // ---------------------------------------------------------------------------
+  static const _kBoothServers = 'booth_servers';
+  static String? _boothOrigin;
+  static DateTime? _lastServerProbe;
+
+  /// Origin for QR codes and share links that other people's phones open.
+  static String get shareOrigin => _boothOrigin ?? webOrigin;
+
+  static List<String> get knownServers {
+    final raw = LocalStore.getString(_kBoothServers);
+    if (raw == null) return const [];
+    try {
+      final list = (jsonDecode(raw) as List).map((e) => e.toString()).toList();
+      return {...list, _defaultBaseUrl}.toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static Future<void> refreshNetworkInfo() async {
+    try {
+      final res = await http.get(Uri.parse('$apiBaseUrl/network')).timeout(const Duration(seconds: 4));
+      if (res.statusCode != 200) return;
+      final info = jsonDecode(res.body);
+      if (info is! Map || info['lan'] != true) {
+        _boothOrigin = null;
+        await LocalStore.setString(_kBoothServers, null);
+        return;
+      }
+      final preferred = info['preferred']?.toString();
+      _boothOrigin = preferred != null && preferred.startsWith('http') ? preferred : null;
+      final origins = <String>[
+        if (info['name'] is String) info['name'] as String,
+        if (info['public'] is String) info['public'] as String,
+        ...((info['urls'] as List?) ?? const []).map((e) => e.toString()),
+      ].where((o) => RegExp(r'^https?://[^/\s]+$').hasMatch(o));
+      final servers = {apiBaseUrl, ...origins.map((o) => '$o/api')}.toList();
+      await LocalStore.setString(_kBoothServers, jsonEncode(servers));
+    } catch (_) {
+      // keep what we had
+    }
+  }
+
+  /// After a network error: tries the other addresses this server reported
+  /// (at most every 15 s). True when the app switched to one that answers.
+  static Future<bool> _switchToReachableServer() async {
+    final candidates = knownServers.where((u) => u != apiBaseUrl).toList();
+    if (candidates.isEmpty) return false;
+    final now = DateTime.now();
+    if (_lastServerProbe != null && now.difference(_lastServerProbe!) < const Duration(seconds: 15)) return false;
+    _lastServerProbe = now;
+    final answers = await Future.wait(candidates.map((base) async {
+      try {
+        final r = await http.get(Uri.parse('$base/network')).timeout(const Duration(seconds: 3));
+        return r.statusCode == 200;
+      } catch (_) {
+        return false;
+      }
+    }));
+    final i = answers.indexOf(true);
+    if (i < 0) return false;
+    apiBaseUrl = candidates[i];
+    unawaited(refreshNetworkInfo());
+    return true;
+  }
+
+  @visibleForTesting
+  static void resetBoothStateForTest() {
+    _boothOrigin = null;
+    _lastServerProbe = null;
+  }
   static bool get isSignedIn => _token != null && currentUser != null;
 
   // ---------------------------------------------------------------------------
@@ -83,6 +180,12 @@ class ApiService {
     _refreshToken = LocalStore.getString(_kRefresh);
     developerTokenNotifier.value = LocalStore.getString(_kDevToken);
     currentUser = LocalStore.getJson(_kUser);
+    // Accounts cached by an older version may hold obsolete wallet secrets
+    // (removed in Stage 5): drop them from the device.
+    if (currentUser != null && walletSecretFields.any(currentUser!.containsKey)) {
+      currentUser = withoutWalletSecrets(currentUser!);
+      await LocalStore.setJson(_kUser, currentUser);
+    }
     if (_token == null) currentUser = null;
     final theme = LocalStore.getString(_kTheme);
     TrustTraceTheme.themeModeNotifier.value = switch (theme) {
@@ -103,11 +206,13 @@ class ApiService {
     apiBaseUrl = clean;
     await LocalStore.setString(_kBaseUrl, clean);
     await LocalStore.setString(_kBaseUrlBuild, _defaultBaseUrl);
+    _boothOrigin = null;
+    _lastServerProbe = null;
   }
 
   static Future<void> _saveSession(String? token, Map<String, dynamic>? user, {String? refreshToken}) async {
     _token = token;
-    currentUser = user == null ? null : _normalizeUser(user);
+    currentUser = user == null ? null : withoutWalletSecrets(_normalizeUser(user));
     await LocalStore.setString(_kToken, token);
     await LocalStore.setJson(_kUser, currentUser);
     if (token == null) {
@@ -235,7 +340,7 @@ class ApiService {
         'POST' => http.post(uri, headers: headers, body: encoded),
         'PUT' => http.put(uri, headers: headers, body: encoded),
         'PATCH' => http.patch(uri, headers: headers, body: encoded),
-        'DELETE' => http.delete(uri, headers: headers),
+        'DELETE' => http.delete(uri, headers: headers, body: encoded),
         _ => http.get(uri, headers: headers),
       }
           .timeout(timeout);
@@ -249,6 +354,7 @@ class ApiService {
     } on TimeoutException {
       return const ApiResult(0, {}, offline: true, timedOut: true);
     } catch (_) {
+      if (await _switchToReachableServer()) return _send(method, path, body, timeout);
       serverConnectedNotifier.value = false;
       return const ApiResult(0, {}, offline: true);
     }
@@ -274,7 +380,7 @@ class ApiService {
   // ---------------------------------------------------------------------------
   static Future<Map<String, dynamic>> providers() async {
     final res = await _request('GET', '/auth/providers', timeout: const Duration(seconds: 5));
-    return res.ok ? res.data : {'google': {'enabled': false}, 'apple': {'enabled': false}, 'demoLogin': false, 'unreachable': true};
+    return res.ok ? res.data : {'google': {'enabled': false}, 'demoLogin': false, 'unreachable': true};
   }
 
   static Future<ApiResult> login(String email, String password) =>
@@ -308,20 +414,24 @@ class ApiService {
   static Future<ApiResult> oauthSignIn(String provider, String idToken, Map<String, dynamic> extras) =>
       _authCall('/auth/oauth/$provider', {...extras, 'idToken': idToken});
 
-  /// Links Google/Apple to the signed-in account (proves ownership of both).
-  static Future<ApiResult> linkProvider(String provider, String idToken) async {
-    final res = await _request('POST', '/auth/link/$provider', body: {'idToken': idToken});
+  /// Links Google to the signed-in account (proves ownership of both: the
+  /// Google sign-in, plus the account's current password).
+  static Future<ApiResult> linkProvider(String provider, String idToken, {required String currentPassword}) async {
+    final res = await _request('POST', '/auth/link/$provider', body: {'idToken': idToken, 'currentPassword': currentPassword});
     if (res.ok && res.data['user'] is Map) await _saveSession(_token, Map<String, dynamic>.from(res.data['user'] as Map));
     return res;
   }
 
-  static Future<ApiResult> unlinkProvider(String provider) async {
-    final res = await _request('DELETE', '/auth/link/$provider');
+  /// Unlinking needs fresh proof: the current password (or a fresh Google sign-in as [idToken]).
+  static Future<ApiResult> unlinkProvider(String provider, {String? currentPassword, String? idToken}) async {
+    final res = await _request('DELETE', '/auth/link/$provider', body: {
+      if (currentPassword != null) 'currentPassword': currentPassword,
+      if (idToken != null) 'idToken': idToken,
+    });
     if (res.ok && res.data['user'] is Map) await _saveSession(_token, Map<String, dynamic>.from(res.data['user'] as Map));
     return res;
   }
 
-  static Future<ApiResult> recoverWallet(String input) => _authCall('/wallet/recover', {'recoveryInput': input});
 
   static Future<ApiResult> updateProfile(Map<String, dynamic> fields) async {
     final id = currentUser?['id'];
@@ -332,8 +442,34 @@ class ApiService {
     return res;
   }
 
-  static Future<ApiResult> changePassword(String current, String next) =>
-      _request('PUT', '/auth/password', body: {'currentPassword': current, 'newPassword': next});
+  /// [idToken]: a fresh Google sign-in, required to set a first password on
+  /// an account that signs in only with Google.
+  static Future<ApiResult> changePassword(String current, String next, {String? idToken}) =>
+      _request('PUT', '/auth/password', body: {'currentPassword': current, 'newPassword': next, if (idToken != null) 'idToken': idToken});
+
+  /// Asks to change the sign-in email. The server re-authenticates (current
+  /// password, or a fresh Google sign-in as [idToken]) and emails a
+  /// confirmation link to the new address; the old address stays active until
+  /// that link is opened.
+  static Future<ApiResult> requestEmailChange(String email, {String? currentPassword, String? idToken}) async {
+    final res = await _request('POST', '/auth/email-change', body: {
+      'email': email,
+      if (currentPassword != null) 'currentPassword': currentPassword,
+      if (idToken != null) 'idToken': idToken,
+    });
+    if (res.ok && res.data['user'] is Map) {
+      await _saveSession(_token, {...?currentUser, ...Map<String, dynamic>.from(res.data['user'] as Map)});
+    }
+    return res;
+  }
+
+  static Future<ApiResult> cancelEmailChange() async {
+    final res = await _request('DELETE', '/auth/email-change');
+    if (res.ok && res.data['user'] is Map) {
+      await _saveSession(_token, {...?currentUser, ...Map<String, dynamic>.from(res.data['user'] as Map)});
+    }
+    return res;
+  }
 
   static Future<ApiResult> deleteAccount() async {
     final res = await _request('DELETE', '/auth/account/${currentUser?['id']}');
@@ -354,6 +490,8 @@ class ApiService {
       }
       await LocalStore.setJson(_kDashboard, res.data);
       unawaited(refreshIssuerDid());
+      unawaited(refreshKeyRegistry());
+      unawaited(refreshNetworkInfo());
       return {...res.data, 'offline': false};
     }
     final cached = LocalStore.getJson(_kDashboard) ?? {};
@@ -377,6 +515,36 @@ class ApiService {
   }
 
   static EcPoint? cachedIssuerKey() => publicKeyFromDidDocument(LocalStore.getJson(_kIssuerDid));
+
+  /// Every institution's public keys (current and historical) plus the legacy
+  /// registrar key — cached so Offline QR codes can be checked with no connection.
+  static Future<bool> refreshKeyRegistry() async {
+    final res = await _request('GET', '/did/registry', timeout: const Duration(seconds: 8));
+    if (res.ok && res.data['institutions'] is List) {
+      await LocalStore.setJson(_kKeyRegistry, res.data);
+      if (res.data['legacy'] is Map) await LocalStore.setJson(_kIssuerDid, Map<String, dynamic>.from(res.data['legacy'] as Map));
+      return true;
+    }
+    return false;
+  }
+
+  static Map<String, dynamic>? cachedKeyRegistry() => LocalStore.getJson(_kKeyRegistry);
+
+  /// Live registry status of Offline-QR credentials (id + hash only; sent
+  /// without the session, and the answer names nobody).
+  static Future<ApiResult> verifyStatus(List<Map<String, String>> credentials) async {
+    try {
+      final res = await http
+          .post(Uri.parse('$apiBaseUrl/verify/status'), headers: {'Content-Type': 'application/json'}, body: jsonEncode({'credentials': credentials}))
+          .timeout(const Duration(seconds: 10));
+      final decoded = jsonDecode(res.body);
+      return ApiResult(res.statusCode, decoded is Map ? Map<String, dynamic>.from(decoded) : {});
+    } on TimeoutException {
+      return const ApiResult(0, {}, offline: true, timedOut: true);
+    } catch (_) {
+      return const ApiResult(0, {}, offline: true);
+    }
+  }
 
   // ---------------------------------------------------------------------------
   // Certificates & credentials
@@ -409,6 +577,11 @@ class ApiService {
 
   static Future<ApiResult> approveMint(String credId) => _request('POST', '/credentials/$credId/approve-mint', body: {});
 
+  /// A registrar's recorded review decision ('approve' / 'reject' with a reason),
+  /// as the student's institution or as the event organiser.
+  static Future<ApiResult> reviewDecision(String credId, String decision, String reason) =>
+      _request('POST', '/credentials/$credId/review', body: {'decision': decision, 'reason': reason});
+
   static Future<ApiResult> revokeCredential(String credId) =>
       _request('POST', '/credentials/$credId/revoke', body: {'reason': 'Revoked by the registrar.'});
 
@@ -423,8 +596,26 @@ class ApiService {
     return res.ok && res.data['proof'] is Map ? Map<String, dynamic>.from(res.data['proof'] as Map) : null;
   }
 
-  static Future<ApiResult> verifyLookup(String lookup) =>
-      _request('POST', '/verify', body: {'candidateLookup': lookup}, timeout: const Duration(seconds: 20));
+  static Future<ApiResult> verifyLookup(String lookup, {bool legacyPortfolio = false}) => _request('POST', '/verify',
+      body: {'candidateLookup': lookup, if (legacyPortfolio) 'legacyPortfolio': true}, timeout: const Duration(seconds: 20));
+
+  /// Checks a whole credential file (e.g. from a JSON QR) against the registry.
+  static Future<ApiResult> verifyPresented(Map<String, dynamic> vc) =>
+      _request('POST', '/verify', body: {'rawVcJson': vc}, timeout: const Duration(seconds: 20));
+
+  /// Approved institutions for sign-up (IPTA or IPTS).
+  static Future<List<Map<String, dynamic>>> institutions(String category) async {
+    final res = await _request('GET', '/institutions?category=$category', timeout: const Duration(seconds: 15));
+    return res.ok ? listOf(res.data['institutions']) : <Map<String, dynamic>>[];
+  }
+
+  /// A 30-day share link for the signed-in student's portfolio or one credential.
+  static Future<ApiResult> createShareLink({String? credentialId}) => _request('POST', '/share-links',
+      body: credentialId == null ? {'kind': 'portfolio'} : {'kind': 'credential', 'credentialId': credentialId});
+
+  /// Talent search, filtered on the server (approved recruiters only).
+  static Future<ApiResult> recruiterSearch({String q = '', String field = 'ALL', int minScore = 0}) =>
+      _request('GET', '/recruiter/search?${Uri(queryParameters: {'q': q, 'field': field, 'minScore': '$minScore'}).query}');
 
   // ---------------------------------------------------------------------------
   // Recruiter shortlist
@@ -441,6 +632,55 @@ class ApiService {
 
   static Future<ApiResult> removeFromRecruiterShortlist(String recruiterId, String studentUserId) =>
       _request('DELETE', '/recruiter/$recruiterId/shortlist/$studentUserId');
+
+  // ---------------------------------------------------------------------------
+  // Original certificate files (Stage 4). Same rules as the website: the
+  // server decides who may see a file and returns a 2-minute viewing grant;
+  // the file is fetched with the session and the grant in headers (never in a
+  // URL) and kept in memory only. Nothing is cached on the device.
+  // ---------------------------------------------------------------------------
+  static Future<OriginalFileResult> fetchOriginal(String credentialId) async {
+    final meta = await _request('GET', '/credentials/${Uri.encodeComponent(credentialId)}/original');
+    if (!meta.ok) return OriginalFileResult(error: meta.error);
+    final access = meta.data['access'];
+    final contentPath = access is Map ? '${access['contentPath'] ?? ''}' : '';
+    final grant = access is Map ? '${access['grant'] ?? ''}' : '';
+    if (contentPath.isEmpty || grant.isEmpty) return const OriginalFileResult(error: 'The original certificate is not available.');
+    final uri = Uri.parse('$webOrigin$contentPath');
+    try {
+      final res = await http.get(uri, headers: {
+        if (_token != null) 'Authorization': 'Bearer $_token',
+        'X-Original-Grant': grant,
+      }).timeout(const Duration(seconds: 60));
+      if (res.statusCode != 200) {
+        String? message;
+        try {
+          final decoded = jsonDecode(res.body);
+          if (decoded is Map) message = decoded['error']?.toString();
+        } catch (_) {}
+        return OriginalFileResult(error: message ?? 'Could not open the original (${res.statusCode}).');
+      }
+      final original = meta.data['original'] is Map ? Map<String, dynamic>.from(meta.data['original'] as Map) : <String, dynamic>{};
+      return OriginalFileResult(bytes: res.bodyBytes, original: original, viewerRole: '${meta.data['viewerRole'] ?? ''}');
+    } on TimeoutException {
+      return const OriginalFileResult(error: timeoutMessage);
+    } catch (_) {
+      return const OriginalFileResult(error: offlineMessage);
+    }
+  }
+
+  static Future<ApiResult> setOriginalSharing(String credentialId, bool shared) =>
+      _request('PATCH', '/credentials/${Uri.encodeComponent(credentialId)}/original/sharing', body: {'shared': shared});
+
+  /// PDF pages rendered by the platform (iOS PDFKit) as PNG images, or null
+  /// where no PDF renderer is available (then the app says so).
+  static Future<List<Uint8List>?> renderPdfPages(Uint8List pdf) async {
+    try {
+      final res = await _filePickerChannel.invokeMethod<dynamic>('renderPdfPages', {'data': pdf, 'maxPages': 20});
+      if (res is List) return res.whereType<Uint8List>().toList();
+    } catch (_) {}
+    return null;
+  }
 
   // ---------------------------------------------------------------------------
   // Native pickers (ios/Runner/AppDelegate.swift)

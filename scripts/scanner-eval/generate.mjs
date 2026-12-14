@@ -238,9 +238,25 @@ export async function generateDataset(outDir = OUT) {
       });
       // F7: uploading somebody else's certificate unchanged (name mismatch).
       await write(`${key}_someone_else.jpg`, origJpeg, { holder, category: 'forged', kind: "someone else's certificate", expect: 'rejected', fields: truth(key) });
-      // F8: AI-generated template content.
+      // F8: AI-generated template content. Template similarity alone never
+      // establishes fraud (Stage 3), so it goes to a registrar, not rejection.
       const ai = TEMPLATES.hackathon({ ...FIELDS.hackathon, name: holder, title: 'Global Institute of Artificial Intelligence Award' });
-      await write(`ai_template.jpg`, await sharp(svgDoc(ai.svg)).jpeg({ quality: 85 }).toBuffer(), { holder, category: 'forged', kind: 'AI-generated template content', expect: 'rejected', fields: {} });
+      await write(`ai_template.jpg`, await sharp(svgDoc(ai.svg)).jpeg({ quality: 85 }).toBuffer(), { holder, category: 'forged', kind: 'AI-generated template content', expect: 'not-verified', fields: {} });
+      // F10: the file itself declares an AI image generator (EXIF Software) —
+      // the documented "confirmed" level, so it may be rejected automatically.
+      await write(`${key}_ai_generator_metadata.jpg`, await sharp(lossless).withMetadata({ exif: { IFD0: { Software: 'Midjourney v6.1' } } }).jpeg({ quality: 85 }).toBuffer(), {
+        holder, category: 'forged', kind: 'file metadata declares an AI image generator', expect: 'rejected', fields: truth(key)
+      });
+      // False-positive guards: a genuine certificate saved under an AI tool's
+      // export name, and one whose signatory shares a name with an AI-template
+      // name. Both are weak indicators → a registrar looks; never rejected.
+      await write(`ChatGPT Image Mar 3, 2025, 10_15_22 AM.jpg`, digitalJpeg, {
+        holder, category: 'genuine', kind: 'genuine, saved under an AI tool export filename', expect: 'review', fields: truth(key)
+      });
+      const signatory = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">${text(800, 1010, 26, 'Prof. Kenji Tanaka, Programme Director', { fill: '#444' })}</svg>`);
+      await write(`${key}_signatory_common_name.jpg`, await sharp(lossless).composite([{ input: signatory, left: 0, top: 0 }]).jpeg({ quality: 85 }).toBuffer(), {
+        holder, category: 'genuine', kind: 'genuine, signatory name also seen in AI templates', expect: 'review', fields: truth(key)
+      });
       // Degraded uploads of a genuine certificate.
       await write(`${key}_blurry.jpg`, await sharp(lossless).blur(4).jpeg({ quality: 80 }).toBuffer(), { holder, category: 'degraded', kind: 'blurry photo', expect: 'inconclusive', fields: truth(key) });
       await write(`${key}_tiny.jpg`, await sharp(lossless).resize(300).jpeg({ quality: 70 }).toBuffer(), { holder, category: 'degraded', kind: 'tiny thumbnail', expect: 'inconclusive', fields: truth(key) });

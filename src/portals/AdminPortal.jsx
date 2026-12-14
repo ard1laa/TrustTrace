@@ -27,8 +27,10 @@ import {
   Loader2,
   ShieldCheck,
   Stamp,
-  Layers
+  Layers,
+  FileText
 } from 'lucide-react';
+import OriginalViewerModal from '../components/OriginalViewerModal.jsx';
 import { axisNames } from '../../shared/skillTaxonomy.js';
 import AccessRequestsPanel from '../components/AccessRequestsPanel.jsx';
 import { CredentialTags } from '../components/CredentialTags.jsx';
@@ -56,6 +58,7 @@ export default function AdminPortal({
   soliditySource,
   isDark,
   onApproveMint,
+  onReviewDecision,
   onChangeState,
   onRevokeCredential,
   onDeleteCredential,
@@ -67,36 +70,39 @@ export default function AdminPortal({
   onReviewAccess
 }) {
   const [activeSubTab, setActiveSubTab] = useState('issuance'); // 'issuance' | 'registry' | 'benchmark' | 'ledger'
+  // The student's original uploaded file, for review (Stage 4).
+  const [viewingOriginal, setViewingOriginal] = useState(null);
+  const originalButton = (c) =>
+    c.original?.available ? (
+      <button onClick={() => setViewingOriginal(c)} className="linkedin-btn-neutral text-xs py-1.5 px-3" title="Open the file the student uploaded">
+        <FileText className="w-3.5 h-3.5 text-[#0A66C2]" />
+        <span>Original</span>
+      </button>
+    ) : null;
   const [issuing, setIssuing] = useState(false);
-  const [scopeToMyInstitution, setScopeToMyInstitution] = useState(true);
+  const adminInstitution = (adminUser?.institutionName || adminUser?.university || 'University Registrar Office').trim();
+  const hasInstitution = Boolean(adminUser?.institutionId);
 
-  const adminInstitution = (adminUser?.university || 'University Registrar Office').trim();
-
-  // Scope students and credentials to this University Admin's Institution
-  const matchesAdminInstitution = (uniStr) => {
-    if (!scopeToMyInstitution) return true;
-    const target = adminInstitution.toLowerCase();
-    const candidate = (uniStr || '').trim().toLowerCase();
-    if (!candidate) return true;
-    // Demo registrar office matches default university / registrar items or exact match
-    if (
-      target.includes('registrar') &&
-      (candidate.includes('registrar') || candidate.includes('university'))
-    ) {
-      return true;
+  // The server only sends this registrar's own institution's students and
+  // credentials, so no further filtering is needed (or possible) here.
+  const scopedStudents = students;
+  // The server also sends certificates this institution reviews as the event
+  // organiser (cross-institution review); those are not its own issued records.
+  const scopedCredentials = credentials.filter((c) => c.institutionId === adminUser?.institutionId);
+  const crossReviews = credentials.filter(
+    (c) => c.state !== 'Draft' && (c.reviewInstitutions || []).length > 1 && (c.awaitingYourDecision || ['conflict', 'resolved'].includes(c.review?.status))
+  );
+  const otherInstitution = (c) => (c.reviewInstitutions || []).find((r) => r.institutionId !== adminUser?.institutionId)?.name || '';
+  // Recorded decisions need a reason when rejecting (shown to the student).
+  const decide = (credId, decision) => {
+    if (decision === 'reject') {
+      const reason = window.prompt('Reason for rejecting this certificate (shown to the student and recorded):', '');
+      if (reason === null) return;
+      if (reason.trim().length < 3) return onNotify?.('Give a reason of at least a few words.');
+      return onReviewDecision?.(credId, 'reject', reason.trim());
     }
-    return candidate.includes(target) || target.includes(candidate);
+    return onReviewDecision ? onReviewDecision(credId, 'approve', 'Approved') : onApproveMint(credId);
   };
-
-  const scopedStudents = students.filter((s) => matchesAdminInstitution(s.university));
-  const scopedCredentials = credentials.filter((c) => {
-    const stu = students.find((s) => s.id === c.studentUserId);
-    return (
-      matchesAdminInstitution(c.studentUniversity) ||
-      matchesAdminInstitution(c.issuingOrganization) ||
-      matchesAdminInstitution(stu?.university)
-    );
-  });
 
   // Direct Admin Issuance Form (Select Student OR enter email/DID)
   const [manualForm, setManualForm] = useState({
@@ -108,8 +114,40 @@ export default function AdminPortal({
     issuanceDate: new Date().toISOString().slice(0, 10),
     competencyDomain: 'Leadership',
     attainedLevel: 'Expert / Mastery',
-    masteryScore: 95
+    masteryScore: 95,
+    validUntil: ''
   });
+
+  // Stage 14: the institution's signing key (public status only) and the
+  // registrar's one-time first-key set-up (Stage 9B route).
+  const [signingKey, setSigningKey] = useState(null);
+  const [settingUpKey, setSettingUpKey] = useState(false);
+  const loadSigningKey = async () => {
+    try {
+      const res = await apiFetch('/api/admin/signing-key');
+      if (res.ok) setSigningKey(await res.json());
+    } catch {
+      // status line stays hidden
+    }
+  };
+  useEffect(() => {
+    loadSigningKey();
+  }, []);
+  const handleSetUpSigningKey = async () => {
+    const reason = window.prompt('Reason for setting up your institution\'s signing key (recorded in the audit log):', 'First signing key for our institution');
+    if (reason === null) return;
+    setSettingUpKey(true);
+    try {
+      const res = await apiFetch('/api/admin/signing-key/initialize', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason }) });
+      const data = await res.json();
+      if (onNotify) onNotify(res.ok ? data.message : data.error || 'The signing key could not be set up.');
+      await loadSigningKey();
+    } catch (err) {
+      if (onNotify) onNotify(err.message);
+    } finally {
+      setSettingUpKey(false);
+    }
+  };
 
   // New Logo Registry Rule Form
   const [newRuleForm, setNewRuleForm] = useState({
@@ -158,6 +196,7 @@ export default function AdminPortal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...manualForm,
+          validUntil: manualForm.validUntil || undefined,
           validationMode: 'auto'
         })
       });
@@ -179,6 +218,19 @@ export default function AdminPortal({
         body: JSON.stringify({ active })
       });
       if (onRefreshData) await onRefreshData();
+    } catch {
+      // ignore
+    }
+  };
+
+  // Removal is recorded (who and when) and kept in the shared registry's history.
+  const handleRemoveRule = async (rule) => {
+    if (!window.confirm(`Remove "${rule.name}" from the shared registry? Registrars of every institution use it.`)) return;
+    try {
+      const res = await apiFetch(`/api/admin/logo-registry/${rule.id}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (onNotify) onNotify(res.ok ? data.message || 'Rule removed.' : data.error || 'Could not remove the rule.');
+      if (res.ok && onRefreshData) await onRefreshData();
     } catch {
       // ignore
     }
@@ -223,7 +275,9 @@ export default function AdminPortal({
     }
   };
 
-  const draftQueue = scopedCredentials.filter((c) => c.state === 'Draft');
+  // Drafts this institution can decide on: its own students', and ones it
+  // reviews as the event organiser.
+  const draftQueue = credentials.filter((c) => c.state === 'Draft' && c.awaitingYourDecision !== false && c.review?.status !== 'conflict');
   const chartTextColor = isDark ? '#C9D1D9' : '#404040';
   const chartGridColor = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.07)';
 
@@ -241,16 +295,14 @@ export default function AdminPortal({
                 <h1 className="text-base sm:text-lg font-bold text-[#191919] dark:text-white">
                   {adminUser?.name || 'Dr. Sam Rivera'}
                 </h1>
-                <button
-                  type="button"
-                  onClick={() => setScopeToMyInstitution((prev) => !prev)}
+                <span
                   className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-[#EBF3FB] text-[#0A66C2] dark:bg-[#0A66C2]/20 dark:text-[#58A6FF] border border-[#0A66C2]/30"
-                  title="Toggle Institution Scope vs. Consortium View"
+                  title="Registrars can only see and manage their own institution's records"
                 >
-                  {scopeToMyInstitution
-                    ? `Institution Scope: ${adminInstitution}`
-                    : 'Scope: All Consortium Institutions'}
-                </button>
+                  {hasInstitution
+                    ? `Institution Scope: ${adminInstitution}${adminUser?.institution?.code ? ` (${adminUser.institution.code})` : ''}`
+                    : 'Not linked to an institution yet — ask the Platform Operator'}
+                </span>
               </div>
               <p className="text-xs text-[#666666] dark:text-[#8B949E]">
                 {adminUser?.departmentRole || 'Office of the Registrar'} • {adminInstitution}
@@ -346,8 +398,17 @@ export default function AdminPortal({
                           {draft.achievementTitle}
                         </div>
                         <div className="text-xs text-[#666666] dark:text-[#8B949E]">
-                          {draft.studentName} ({draft.studentId}) • {draft.competencyDomain}
+                          {draft.studentName}{draft.studentId ? ` (${draft.studentId})` : ''} • {draft.competencyDomain}
                         </div>
+                        {draft.reviewRole === 'organiser' ? (
+                          <p className="text-[11px] font-semibold text-[#0A66C2] dark:text-[#58A6FF]">
+                            Your institution organised this event · student of {otherInstitution(draft) || 'another institution'}
+                          </p>
+                        ) : otherInstitution(draft) ? (
+                          <p className="text-[11px] font-semibold text-[#0A66C2] dark:text-[#58A6FF]">
+                            Event organised by {otherInstitution(draft)} — they can review it too
+                          </p>
+                        ) : null}
                         <CredentialTags credential={draft} />
                         {['review', 'inconclusive'].includes(draft.aiForensics?.outcome) ? (
                           <div className="space-y-0.5">
@@ -359,6 +420,7 @@ export default function AdminPortal({
                                 <li key={reason}>• {reason.replace(/^Gate \d: /, '')}</li>
                               ))}
                             </ul>
+                            <p className="text-[10px] text-[#666666] dark:text-[#8B949E]">Automatic findings are signs to check, not proof of fraud.</p>
                           </div>
                         ) : (
                           <p className="text-[11px] text-[#666666] dark:text-[#8B949E]">
@@ -368,15 +430,16 @@ export default function AdminPortal({
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
+                        {originalButton(draft)}
                         <button
-                          onClick={() => onApproveMint(draft.id)}
+                          onClick={() => decide(draft.id, 'approve')}
                           className="linkedin-btn-primary text-xs py-1.5 px-3.5"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           <span>Approve, Sign &amp; Mint</span>
                         </button>
                         <button
-                          onClick={() => onDeleteCredential(draft.id)}
+                          onClick={() => decide(draft.id, 'reject')}
                           className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-semibold text-red-600 bg-red-500/10 hover:bg-red-500/20"
                         >
                           <XCircle className="w-3.5 h-3.5" />
@@ -389,6 +452,59 @@ export default function AdminPortal({
               )}
             </div>
 
+            {/* Cross-institution reviews: a second opinion from the other institution, and escalations */}
+            {crossReviews.length > 0 && (
+              <div className="linkedin-card p-4 sm:p-5">
+                <div className="pb-3 border-b border-[#E0DFDC] dark:border-[#30363D]">
+                  <h2 className="font-bold text-base text-[#191919] dark:text-white">Cross-institution reviews ({crossReviews.length})</h2>
+                  <p className="text-[11px] text-[#666666] dark:text-[#8B949E] mt-0.5">
+                    Certificates two institutions can review. If the decisions differ, the Platform Operator makes the final decision.
+                  </p>
+                </div>
+                <div className="space-y-2.5 mt-3">
+                  {crossReviews.map((c) => (
+                    <div key={c.id} className="p-3.5 rounded-xl border border-[#E0DFDC] dark:border-[#30363D] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="space-y-1 min-w-0">
+                        <div className="font-bold text-sm text-[#191919] dark:text-white">{c.achievementTitle}</div>
+                        <div className="text-xs text-[#666666] dark:text-[#8B949E]">{c.studentName} • {c.issuingOrganization}</div>
+                        <ul className="text-[11px] text-[#666666] dark:text-[#8B949E] space-y-0.5">
+                          {(c.review?.decisions || []).map((d) => (
+                            <li key={d.id}>
+                              • {(c.reviewInstitutions || []).find((r) => r.institutionId === d.institutionId)?.name || 'Institution'}: {d.decision === 'approve' ? 'approved' : 'rejected'}
+                              {d.reason ? ` — “${d.reason}”` : ''}
+                            </li>
+                          ))}
+                        </ul>
+                        {c.review?.status === 'conflict' && <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">Decisions differ — with the Platform Operator for a final decision.</p>}
+                        {c.review?.status === 'resolved' && (
+                          <p className="text-[11px] font-semibold text-[#191919] dark:text-white">
+                            Final decision (Platform Operator): {c.review.final?.decision === 'approve' ? 'approved' : 'rejected'} — “{c.review.final?.reason}”
+                          </p>
+                        )}
+                      </div>
+                      {(c.awaitingYourDecision || c.original?.available) && (
+                        <div className="flex items-center gap-2 shrink-0">
+                          {originalButton(c)}
+                          {c.awaitingYourDecision && (
+                            <>
+                              <button onClick={() => decide(c.id, 'approve')} className="linkedin-btn-primary text-xs py-1.5 px-3.5">
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>Agree / Approve</span>
+                              </button>
+                              <button onClick={() => decide(c.id, 'reject')} className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-semibold text-red-600 bg-red-500/10 hover:bg-red-500/20">
+                                <XCircle className="w-3.5 h-3.5" />
+                                <span>Reject</span>
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Issued Credentials & State Machine Lifecycle */}
             <div className="linkedin-card p-4 sm:p-5">
               <div className="pb-3 border-b border-[#E0DFDC] dark:border-[#30363D] flex items-center justify-between">
@@ -396,7 +512,7 @@ export default function AdminPortal({
                   Issued Credentials ({scopedCredentials.length})
                 </h2>
                 <span className="text-[11px] font-semibold text-[#666666] dark:text-[#8B949E]">
-                  {scopeToMyInstitution ? adminInstitution : 'All Institutions'}
+                  {adminInstitution}
                 </span>
               </div>
 
@@ -424,6 +540,9 @@ export default function AdminPortal({
                         <select
                           value={cred.state}
                           onChange={(e) => onChangeState(cred.id, e.target.value)}
+                          // Drafts are decided in the review queue; disputed ones by the Platform Operator.
+                          disabled={cred.state === 'Draft' || cred.review?.status === 'conflict'}
+                          title={cred.state === 'Draft' ? 'Approve or reject it in the queue above' : cred.review?.status === 'conflict' ? 'With the Platform Operator' : undefined}
                           className="linkedin-input w-auto text-xs py-1 px-2 font-semibold"
                         >
                           {LIFECYCLE_STATES.map((st) => (
@@ -432,6 +551,12 @@ export default function AdminPortal({
                             </option>
                           ))}
                         </select>
+
+                        {cred.original?.available && (
+                          <button onClick={() => setViewingOriginal(cred)} className="linkedin-btn-neutral text-xs py-1 px-2.5">
+                            Original
+                          </button>
+                        )}
 
                         { onOpenProofModal && (
                           <button
@@ -475,6 +600,26 @@ export default function AdminPortal({
                   Direct Admin Issuance
                 </h2>
               </div>
+              {signingKey && (
+                <div className="pt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-[#666666] dark:text-[#8B949E]">
+                    {signingKey.initialized ? (
+                      <>Signs with <span className="font-mono">{signingKey.activeKeyId}</span></>
+                    ) : signingKey.keys?.length ? (
+                      'No active signing key — the Platform Operator must set up a new one.'
+                    ) : (
+                      'Your institution has no signing key yet, so nothing can be issued.'
+                    )}
+                    {!signingKey.issuingAvailable && signingKey.initialized ? ' (issuing is turned off on this server)' : ''}
+                  </span>
+                  {!signingKey.initialized && !signingKey.keys?.length && (
+                    <button type="button" onClick={handleSetUpSigningKey} disabled={settingUpKey} className="linkedin-btn-neutral text-xs py-1.5 px-3">
+                      {settingUpKey ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5 text-[#0A66C2]" />}
+                      <span>Set up our signing key</span>
+                    </button>
+                  )}
+                </div>
+              )}
 
               <form onSubmit={handleManualIssueSubmit} className="space-y-3 pt-3">
                 {scopedStudents.length > 0 && (
@@ -576,6 +721,17 @@ export default function AdminPortal({
                   </div>
                 </div>
 
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Expires on (optional)</label>
+                  <input
+                    type="date"
+                    min={new Date(Date.now() + 86400000).toISOString().slice(0, 10)}
+                    value={manualForm.validUntil}
+                    onChange={(e) => setManualForm({ ...manualForm, validUntil: e.target.value })}
+                    className="linkedin-input text-xs"
+                  />
+                </div>
+
                 <button
                   type="submit"
                   disabled={issuing}
@@ -586,7 +742,7 @@ export default function AdminPortal({
                   ) : (
                     <>
                       <ShieldCheck className="w-4 h-4" />
-                      <span>Issue &amp; Mint Soulbound Badge</span>
+                      <span>Issue &amp; Anchor Credential</span>
                     </>
                   )}
                 </button>
@@ -620,6 +776,14 @@ export default function AdminPortal({
                     </div>
                   </div>
 
+                  <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    onClick={() => handleRemoveRule(rule)}
+                    className="px-2.5 py-1 rounded-full text-xs font-semibold text-red-600 bg-red-500/10 hover:bg-red-500/20"
+                    title="Remove (kept in the audit history)"
+                  >
+                    Remove
+                  </button>
                   <button
                     onClick={() => handleToggleRule(rule.id, !rule.active)}
                     className={`px-3 py-1 rounded-full text-xs font-semibold ${
@@ -630,6 +794,7 @@ export default function AdminPortal({
                   >
                     {rule.active ? 'Active' : 'Disabled'}
                   </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -673,9 +838,14 @@ export default function AdminPortal({
       {activeSubTab === 'benchmark' && (
         <div className="linkedin-card p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#E0DFDC] dark:border-[#30363D]">
-            <h2 className="font-bold text-base text-[#191919] dark:text-white">
-              SQL vs. Blockchain Performance Benchmark
-            </h2>
+            <div>
+              <h2 className="font-bold text-base text-[#191919] dark:text-white">
+                SQL vs. Blockchain Performance Benchmark
+              </h2>
+              <p className="text-xs text-[#666666] dark:text-[#8B949E] mt-0.5">
+                Only the ECDSA P-256 signing/verification time is measured on this server; the SQL vs. blockchain latency, throughput and storage curves are modelled estimates, not measurements.
+              </p>
+            </div>
             <div className="flex items-center gap-2">
               <select
                 value={maxBenchmarkScale}
@@ -803,13 +973,13 @@ export default function AdminPortal({
         </div>
       )}
 
-      {/* TAB 4: LIVE LEDGER, ESP32-S3 SERIAL MONITOR & SOLIDITY ERC-5192 SOURCE */}
+      {/* TAB 4: LIVE LEDGER & SOLIDITY REGISTRY CONTRACT SOURCE */}
       {activeSubTab === 'ledger' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div className="lg:col-span-6 linkedin-card p-4 sm:p-5 space-y-3">
             <h2 className="font-bold text-base text-[#191919] dark:text-white flex items-center gap-2">
               <Terminal className="w-4 h-4 text-[#0A66C2]" />
-              <span>Live IBFT &amp; ESP32-S3 Serial Log</span>
+              <span>Simulated Ledger Log (in-app demo — not the Besu chain)</span>
             </h2>
             <div className="p-3 rounded-xl bg-[#0D1117] text-gray-200 font-mono text-xs space-y-2 max-h-[420px] overflow-y-auto border border-[#30363D]">
               {txLogs.map((log) => (
@@ -826,7 +996,7 @@ export default function AdminPortal({
           <div className="lg:col-span-6 linkedin-card p-4 sm:p-5 space-y-3">
             <h2 className="font-bold text-base text-[#191919] dark:text-white flex items-center gap-2">
               <Code2 className="w-4 h-4 text-[#0A66C2]" />
-              <span>ERC-5192 Smart Contract (<code className="font-mono">TrustTraceSBT.sol</code>)</span>
+              <span>Credential Registry Smart Contract (<code className="font-mono">TrustTraceCredentialRegistry.sol</code>)</span>
             </h2>
             <pre className="p-3 rounded-xl bg-[#0D1117] text-emerald-300 font-mono text-[11px] overflow-x-auto max-h-[420px] border border-[#30363D]">
               {soliditySource}
@@ -834,6 +1004,7 @@ export default function AdminPortal({
           </div>
         </div>
       )}
+      <OriginalViewerModal isOpen={Boolean(viewingOriginal)} credential={viewingOriginal} onClose={() => setViewingOriginal(null)} onNotify={onNotify} />
     </div>
   );
 }

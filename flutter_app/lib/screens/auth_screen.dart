@@ -1,9 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:sign_in_with_apple/sign_in_with_apple.dart';
 import '../services/social_auth.dart';
 import '../core/email_domains.dart';
 import '../services/api_service.dart';
@@ -99,9 +97,11 @@ class _AuthScreenState extends State<AuthScreen> {
   bool _devOpen = ApiService.developerTokenNotifier.value != null;
   int _taps = 0;
   DateTime _lastTap = DateTime(2000);
-  // A Google/Apple identity waiting for the rest of sign-up.
+  // A Google identity waiting for the rest of sign-up.
   ({String provider, String idToken})? _pendingSocial;
   String? _notice;
+  // Set when the email already has credentials waiting: they must confirm it from their inbox first.
+  String? _verifySent;
 
   final _name = TextEditingController();
   final _email = TextEditingController();
@@ -112,6 +112,80 @@ class _AuthScreenState extends State<AuthScreen> {
   final _jobTitle = TextEditingController();
   final _companyRegId = TextEditingController();
   final _department = TextEditingController();
+
+  // Institution from the registry: IPTA/IPTS, then an approved institution, or
+  // "My institution is not listed" (a request for the Platform Operator).
+  static const _notListed = '__not_listed__';
+  String? _institutionCategory;
+  String? _institutionId;
+  List<Map<String, dynamic>> _institutions = [];
+  bool _institutionsLoading = false;
+
+  Future<void> _loadInstitutions(String category) async {
+    setState(() {
+      _institutionCategory = category;
+      _institutionId = null;
+      _institutionsLoading = true;
+    });
+    final list = await ApiService.institutions(category);
+    if (!mounted || _institutionCategory != category) return;
+    setState(() {
+      _institutions = list;
+      _institutionsLoading = false;
+    });
+  }
+
+  String? _institutionProblem() {
+    if (_institutionCategory == null) return 'Choose IPTA or IPTS.';
+    if (_institutionId == null) return 'Choose your institution.';
+    if (_institutionId == _notListed && _university.text.trim().length < 3) return 'Enter the full name of your institution.';
+    return null;
+  }
+
+  Map<String, dynamic> get _institutionFields {
+    if (_role != 'student' && _role != 'admin') return {'university': ''};
+    if (_institutionId == _notListed) {
+      return {
+        'institutionRequest': {'name': _university.text.trim(), 'category': _institutionCategory},
+        'university': _university.text.trim(),
+      };
+    }
+    final chosen = _institutions.where((i) => i['id'] == _institutionId).firstOrNull;
+    return {'institutionId': _institutionId, 'university': '${chosen?['name'] ?? ''}'};
+  }
+
+  List<Widget> _institutionPicker(String label) => [
+        DropdownButtonFormField<String>(
+          isExpanded: true,
+          initialValue: _institutionCategory,
+          decoration: _dec('Institution category'),
+          items: const [
+            DropdownMenuItem(value: 'IPTA', child: Text('IPTA — public university')),
+            DropdownMenuItem(value: 'IPTS', child: Text('IPTS — private university or college')),
+          ],
+          onChanged: (v) => v == null ? null : _loadInstitutions(v),
+        ),
+        const SizedBox(height: 12),
+        DropdownButtonFormField<String>(
+          key: ValueKey('inst-$_institutionCategory-${_institutions.length}'),
+          isExpanded: true,
+          initialValue: _institutionId,
+          decoration: _dec(label, hint: _institutionsLoading ? 'Loading…' : null),
+          items: [
+            ..._institutions.map((i) => DropdownMenuItem(value: '${i['id']}', child: Text('${i['name']}', overflow: TextOverflow.ellipsis))),
+            if (_institutionCategory != null) const DropdownMenuItem(value: _notListed, child: Text('My institution is not listed')),
+          ],
+          onChanged: _institutionCategory == null ? null : (v) => setState(() => _institutionId = v),
+        ),
+        if (_institutionId == _notListed) ...[
+          const SizedBox(height: 12),
+          TextField(
+            controller: _university,
+            textCapitalization: TextCapitalization.words,
+            decoration: _dec('Institution name', helper: 'We\'ll send a request to the TrustTrace Platform Operator. Your account works while it is reviewed.'),
+          ),
+        ],
+      ];
 
   List<String> get _stepNames => _steps[_role]!;
   bool get _lastStep => _step == _stepNames.length - 1;
@@ -129,7 +203,7 @@ class _AuthScreenState extends State<AuthScreen> {
     _email.addListener(() => setState(() {}));
   }
 
-  /// The Google/Apple buttons depend on the server's settings. On a first
+  /// The Google button depends on the server's settings. On a first
   /// launch the request can fail while iOS is still asking for Local Network
   /// access (or the server is starting), so keep retrying until it answers.
   Future<void> _loadProviders() async {
@@ -160,7 +234,7 @@ class _AuthScreenState extends State<AuthScreen> {
   Map<String, dynamic> get _profileFields => {
         'role': _role,
         'name': _name.text.trim(),
-        'university': _university.text.trim(),
+        ..._institutionFields,
         'studentId': _studentId.text.trim(),
         'fieldOfStudy': _field ?? '',
         'companyName': _company.text.trim(),
@@ -178,7 +252,9 @@ class _AuthScreenState extends State<AuthScreen> {
     final res = await call();
     if (!mounted) return;
     setState(() => _loading = '');
-    if (res.ok && ApiService.currentUser != null) {
+    if (res.ok && res.data['verificationRequired'] == true) {
+      setState(() => _verifySent = res.data['message']?.toString());
+    } else if (res.ok && ApiService.currentUser != null) {
       widget.onAuthenticated(ApiService.currentUser!, res.data['message']?.toString());
     } else {
       if (res.data['needsOnboarding'] == true) setState(() => _isRegister = true);
@@ -195,11 +271,13 @@ class _AuthScreenState extends State<AuthScreen> {
         if (_pendingSocial == null && _password.text.length < 8) return 'Use at least 8 characters for your password.';
       case 'Your studies':
         if (_field == null) return 'Choose your programme.';
-        if (_university.text.trim().isEmpty) return 'Enter your university.';
+        final problem = _institutionProblem();
+        if (problem != null) return problem;
       case 'Company':
         if (_company.text.trim().isEmpty) return 'Enter your company name.';
       case 'Institution':
-        if (_university.text.trim().isEmpty) return 'Enter your institution.';
+        final problem = _institutionProblem();
+        if (problem != null) return problem;
       case 'Verification':
         if (_needsProof && _proof == null) return 'Attach your ${_role == 'admin' ? 'staff' : 'corporate'} ID to continue.';
     }
@@ -249,9 +327,9 @@ class _AuthScreenState extends State<AuthScreen> {
     }
   }
 
-  String _label(String provider) => provider == 'google' ? 'Google' : 'Apple';
+  String _label(String provider) => 'Google';
 
-  // First contact with a Google/Apple identity: sign in, or start sign-up.
+  // First contact with a Google identity: sign in, or start sign-up.
   Future<void> _handleProviderToken(String provider, String idToken, String name) async {
     if (_isRegister && _pendingSocial != null && _lastStep) return _completeSocialSignup(provider, idToken);
     setState(() {
@@ -321,7 +399,6 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   Future<void> _google() => _social(() => SocialAuth.google(_providers));
-  Future<void> _apple() => _social(SocialAuth.apple);
 
   Future<void> _attachProof(String source) async {
     if (source == 'camera') {
@@ -402,6 +479,7 @@ class _AuthScreenState extends State<AuthScreen> {
                         child: _error == null ? const SizedBox(width: double.infinity) : _errorBox(),
                       ),
                       if (_notice != null && _isRegister && _pendingSocial != null) _noticeBox(),
+                      if (_verifySent != null) _messageBox(_verifySent!),
                       if (!_isRegister) ...[_socialButtons(context, dividerLabel: 'or sign in with email', dividerBelow: true), const SizedBox(height: 4)],
                       AnimatedSwitcher(
                         duration: const Duration(milliseconds: 220),
@@ -578,9 +656,9 @@ class _AuthScreenState extends State<AuthScreen> {
         return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           FieldDropdown(value: _field, onChanged: (v) => setState(() => _field = v)),
           const SizedBox(height: 12),
-          TextField(controller: _university, textCapitalization: TextCapitalization.words, decoration: _dec('University', hint: 'e.g. Universiti Teknologi Malaysia')),
+          ..._institutionPicker('University'),
           const SizedBox(height: 12),
-          TextField(controller: _studentId, decoration: _dec('Student ID (optional)', helper: 'Shown to recruiters who verify you.')),
+          TextField(controller: _studentId, decoration: _dec('Student ID (optional)', helper: 'Included on credentials issued to you.')),
         ]);
       case 'Company':
         return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -592,7 +670,7 @@ class _AuthScreenState extends State<AuthScreen> {
         ]);
       case 'Institution':
         return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          TextField(controller: _university, textCapitalization: TextCapitalization.words, decoration: _dec('Institution', hint: 'e.g. Universiti Malaya')),
+          ..._institutionPicker('Institution'),
           const SizedBox(height: 12),
           TextField(controller: _department, textCapitalization: TextCapitalization.words, decoration: _dec('Department or role', hint: 'Office of the Registrar')),
         ]);
@@ -695,6 +773,17 @@ class _AuthScreenState extends State<AuthScreen> {
     ]);
   }
 
+  Widget _messageBox(String text) => Container(
+        margin: const EdgeInsets.only(bottom: 14),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: TrustTraceTheme.linkedInBlue.withValues(alpha: 0.08),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: TrustTraceTheme.linkedInBlue.withValues(alpha: 0.25)),
+        ),
+        child: Text(text, style: const TextStyle(fontSize: 12.5, height: 1.35)),
+      );
+
   Widget _noticeBox() => Container(
         margin: const EdgeInsets.only(bottom: 14),
         padding: const EdgeInsets.all(12),
@@ -717,20 +806,17 @@ class _AuthScreenState extends State<AuthScreen> {
         ]),
       );
 
-  // Google / Apple. Unconfigured providers are hidden in production; on a
-  // development server they show disabled with the setting to add.
+  // Google. Hidden in production until configured; on a development server it
+  // shows disabled with the setting to add.
   Widget _socialButtons(BuildContext context, {required String dividerLabel, bool dividerBelow = false, bool signup = false}) {
     final busy = _loading.isNotEmpty;
     final hints = _providers['setupHints'] == true;
-    final appleAvailable = Platform.isIOS || Platform.isMacOS;
     final googleOn = _providers['google']?['enabled'] == true;
-    final appleOn = _providers['apple']?['enabled'] == true && appleAvailable;
     final showGoogle = googleOn || hints;
-    final showApple = appleOn || (hints && appleAvailable);
-    if (!showGoogle && !showApple) return const SizedBox.shrink();
+    if (!showGoogle) return const SizedBox.shrink();
     final verb = signup ? 'Sign up with' : 'Continue with';
     final hint = Theme.of(context).hintColor;
-    final missing = [if (showGoogle && !googleOn) 'GOOGLE_CLIENT_ID + GOOGLE_IOS_CLIENT_ID', if (showApple && !appleOn) 'APPLE_BUNDLE_ID'];
+    final missing = [if (showGoogle && !googleOn) 'GOOGLE_CLIENT_ID + GOOGLE_IOS_CLIENT_ID'];
 
     final divider = Padding(
       padding: const EdgeInsets.symmetric(vertical: 12),
@@ -752,24 +838,6 @@ class _AuthScreenState extends State<AuthScreen> {
               : Text('G', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 17, color: googleOn ? const Color(0xFF4285F4) : hint)),
           label: Text('$verb Google', style: const TextStyle(fontWeight: FontWeight.w700)),
         ),
-      if (showGoogle && showApple) const SizedBox(height: 10),
-      if (showApple)
-        appleOn
-            ? SizedBox(
-                height: 46,
-                child: SignInWithAppleButton(
-                  onPressed: busy ? () {} : _apple,
-                  text: '$verb Apple',
-                  borderRadius: const BorderRadius.all(Radius.circular(23)),
-                  style: Theme.of(context).brightness == Brightness.dark ? SignInWithAppleButtonStyle.white : SignInWithAppleButtonStyle.black,
-                ),
-              )
-            : OutlinedButton.icon(
-                onPressed: null,
-                style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(46), shape: const StadiumBorder()),
-                icon: const Icon(Icons.apple, size: 20),
-                label: Text('$verb Apple', style: const TextStyle(fontWeight: FontWeight.w700)),
-              ),
       if (missing.isNotEmpty)
         Padding(
           padding: const EdgeInsets.only(top: 8),

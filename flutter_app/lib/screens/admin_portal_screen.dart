@@ -4,6 +4,7 @@ import '../theme/trusttrace_theme.dart';
 import '../core/skill_taxonomy.dart';
 import '../widgets/common.dart';
 import '../widgets/access_requests_card.dart';
+import '../widgets/original_viewer.dart';
 
 class AdminPortalScreen extends StatefulWidget {
   final Map<String, dynamic> adminUser;
@@ -30,15 +31,15 @@ class _AdminPortalScreenState extends State<AdminPortalScreen> {
   final _titleCtrl = TextEditingController();
   late final TextEditingController _orgCtrl;
   String _domain = '';
-  bool _scopeToInstitution = true;
+
+  // Registrars are linked to one institution; the server only sends its records.
+  String get _institutionName =>
+      '${widget.adminUser['institutionName'] ?? ''}'.isNotEmpty ? '${widget.adminUser['institutionName']}' : '${widget.adminUser['university'] ?? 'University Registrar Office'}';
 
   @override
   void initState() {
     super.initState();
-    _orgCtrl = TextEditingController(
-      text: (widget.adminUser['university'] ?? 'University Registrar Office')
-          .toString(),
-    );
+    _orgCtrl = TextEditingController(text: _institutionName);
   }
 
   @override
@@ -47,22 +48,6 @@ class _AdminPortalScreenState extends State<AdminPortalScreen> {
     _titleCtrl.dispose();
     _orgCtrl.dispose();
     super.dispose();
-  }
-
-  bool _matchesAdminInstitution(String? uniStr) {
-    if (!_scopeToInstitution) return true;
-    final adminUni =
-        (widget.adminUser['university'] ?? 'University Registrar Office')
-            .toString()
-            .trim()
-            .toLowerCase();
-    final cand = (uniStr ?? '').trim().toLowerCase();
-    if (cand.isEmpty) return true;
-    if (adminUni.contains('registrar') &&
-        (cand.contains('registrar') || cand.contains('university'))) {
-      return true;
-    }
-    return cand.contains(adminUni) || adminUni.contains(cand);
   }
 
   // Skill areas follow the target student's field of study.
@@ -91,18 +76,49 @@ class _AdminPortalScreenState extends State<AdminPortalScreen> {
     showToast(context, res.ok ? '${res.data['message']}' : res.error!, error: !res.ok);
   }
 
+  // Asks for the reason a draft is rejected (at least a few words).
+  Future<String?> _askReason(BuildContext context) async {
+    final controller = TextEditingController();
+    final reason = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Reject certificate'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLines: 3,
+          decoration: const InputDecoration(labelText: 'Reason (shown to the student and recorded)', border: OutlineInputBorder()),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () {
+              final text = controller.text.trim();
+              if (text.length >= 3) Navigator.pop(ctx, text);
+            },
+            child: const Text('Reject'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    return reason;
+  }
+
   @override
   Widget build(BuildContext context) {
-    final adminInstitution =
-        (widget.adminUser['university'] ?? 'University Registrar Office')
-            .toString();
+    final adminInstitution = _institutionName;
+    final linked = '${widget.adminUser['institutionId'] ?? ''}'.isNotEmpty;
+    final code = widget.adminUser['institution'] is Map ? '${(widget.adminUser['institution'] as Map)['code'] ?? ''}' : '';
 
-    final scopedCreds = widget.credentials.where((c) {
-      return _matchesAdminInstitution(c['studentUniversity']?.toString()) ||
-          _matchesAdminInstitution(c['issuingOrganization']?.toString());
-    }).toList();
+    // The server sends this institution's credentials, plus certificates it
+    // reviews as an event organiser (cross-institution review).
+    final myInstitution = '${widget.adminUser['institutionId'] ?? ''}';
+    final scopedCreds = widget.credentials.where((c) => '${c['institutionId'] ?? ''}' == myInstitution).toList();
 
-    final drafts = scopedCreds.where((c) => c['state'] == 'Draft').toList();
+    final drafts = widget.credentials
+        .where((c) => c['state'] == 'Draft' && c['awaitingYourDecision'] != false && (c['review'] is! Map || (c['review'] as Map)['status'] != 'conflict'))
+        .toList();
 
     return ListView(
       padding: pagePadding(context, bottom: 28),
@@ -153,25 +169,20 @@ class _AdminPortalScreenState extends State<AdminPortalScreen> {
                   runSpacing: 6,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    ActionChip(
-                      avatar: Icon(
-                        _scopeToInstitution
-                            ? Icons.filter_alt_outlined
-                            : Icons.public,
+                    Chip(
+                      avatar: const Icon(
+                        Icons.filter_alt_outlined,
                         size: 15,
                         color: TrustTraceTheme.linkedInBlue,
                       ),
                       label: Text(
-                        _scopeToInstitution
-                            ? 'Scoped: $adminInstitution'
-                            : 'Showing All Institutions',
+                        linked
+                            ? 'Scoped: $adminInstitution${code.isNotEmpty ? ' ($code)' : ''}'
+                            : 'Not linked to an institution yet',
                         style: const TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w600,
                         ),
-                      ),
-                      onPressed: () => setState(
-                        () => _scopeToInstitution = !_scopeToInstitution,
                       ),
                     ),
                   ],
@@ -252,6 +263,12 @@ class _AdminPortalScreenState extends State<AdminPortalScreen> {
                               color: Colors.grey,
                             ),
                           ),
+                          if (d['reviewRole'] == 'organiser')
+                            const Padding(
+                              padding: EdgeInsets.only(top: 3),
+                              child: Text('Your institution organised this event (student of another institution)',
+                                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: TrustTraceTheme.linkedInBlue)),
+                            ),
                           const SizedBox(height: 6),
                           CredentialTags(d),
                           if (['review', 'inconclusive'].contains(d['aiForensics']?['outcome'])) ...[
@@ -277,6 +294,14 @@ class _AdminPortalScreenState extends State<AdminPortalScreen> {
                             spacing: 8,
                             runSpacing: 8,
                             children: [
+                              // The file the student uploaded, for the review (Stage 4).
+                              if (hasViewableOriginal(d))
+                                OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                                  onPressed: () => showOriginalViewer(context, d),
+                                  icon: const Icon(Icons.description_outlined, size: 15),
+                                  label: const Text('Original', style: TextStyle(fontSize: 12)),
+                                ),
                               FilledButton.icon(
                                 style: FilledButton.styleFrom(
                                   backgroundColor:
@@ -284,9 +309,9 @@ class _AdminPortalScreenState extends State<AdminPortalScreen> {
                                   visualDensity: VisualDensity.compact,
                                 ),
                                 onPressed: () async {
-                                  await ApiService.approveMint(
-                                    d['id'].toString(),
-                                  );
+                                  final res = await ApiService.reviewDecision(d['id'].toString(), 'approve', 'Approved');
+                                  if (!context.mounted) return;
+                                  showToast(context, res.ok ? '${res.data['message']}' : res.error!, error: !res.ok);
                                   widget.onRefresh();
                                 },
                                 icon: const Icon(Icons.verified, size: 15),
@@ -300,9 +325,12 @@ class _AdminPortalScreenState extends State<AdminPortalScreen> {
                                   visualDensity: VisualDensity.compact,
                                 ),
                                 onPressed: () async {
-                                  await ApiService.deleteCredential(
-                                    d['id'].toString(),
-                                  );
+                                  // Rejection is recorded with a reason (shown to the student).
+                                  final reason = await _askReason(context);
+                                  if (reason == null || !context.mounted) return;
+                                  final res = await ApiService.reviewDecision(d['id'].toString(), 'reject', reason);
+                                  if (!context.mounted) return;
+                                  showToast(context, res.ok ? '${res.data['message']}' : res.error!, error: !res.ok);
                                   widget.onRefresh();
                                 },
                                 child: const Text(
@@ -389,7 +417,7 @@ class _AdminPortalScreenState extends State<AdminPortalScreen> {
                     onPressed: _directIssue,
                     icon: const Icon(Icons.verified_outlined, size: 18),
                     label: const Text(
-                      'Issue & Mint Soulbound Badge',
+                      'Issue & Anchor Credential',
                       style: TextStyle(fontWeight: FontWeight.w700),
                     ),
                   ),
@@ -499,6 +527,13 @@ class _AdminPortalScreenState extends State<AdminPortalScreen> {
                             spacing: 8,
                             runSpacing: 6,
                             children: [
+                              if (hasViewableOriginal(c))
+                                OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                                  onPressed: () => showOriginalViewer(context, c),
+                                  icon: const Icon(Icons.description_outlined, size: 14),
+                                  label: const Text('Original', style: TextStyle(fontSize: 12)),
+                                ),
                               if (!isRevoked)
                                 OutlinedButton.icon(
                                   style: OutlinedButton.styleFrom(

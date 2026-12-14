@@ -59,12 +59,50 @@ import PDFKit
           result(!wanted.isEmpty && schemes.contains(wanted))
         case "interfaceOrientation":
           result(self.interfaceOrientationName())
+        case "renderPdfPages":
+          // An original certificate PDF (Stage 4), rendered to PNG pages in
+          // memory for the in-app viewer. Nothing is written to disk.
+          let args = call.arguments as? [String: Any]
+          guard let data = (args?["data"] as? FlutterStandardTypedData)?.data else {
+            result(nil)
+            return
+          }
+          let maxPages = max(1, min(args?["maxPages"] as? Int ?? 20, 50))
+          DispatchQueue.global(qos: .userInitiated).async {
+            let pages = AppDelegate.renderPdfPages(data: data, maxPages: maxPages)
+            DispatchQueue.main.async { result(pages) }
+          }
         default:
           result(FlutterMethodNotImplemented)
         }
       }
     }
     self.filePickerChannel = channel
+  }
+
+  // Renders up to maxPages pages, about 1600 px on the long side, as PNG.
+  static func renderPdfPages(data: Data, maxPages: Int) -> [FlutterStandardTypedData]? {
+    guard let document = PDFDocument(data: data), document.pageCount > 0, !document.isLocked else { return nil }
+    var pages: [FlutterStandardTypedData] = []
+    for index in 0..<min(document.pageCount, maxPages) {
+      guard let page = document.page(at: index) else { continue }
+      let bounds = page.bounds(for: .mediaBox)
+      let longest = max(bounds.width, bounds.height)
+      guard longest > 0 else { continue }
+      let scale = 1600 / longest
+      let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = 1
+      let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
+        UIColor.white.setFill()
+        context.fill(CGRect(origin: .zero, size: size))
+        context.cgContext.translateBy(x: 0, y: size.height)
+        context.cgContext.scaleBy(x: scale, y: -scale)
+        page.draw(with: .mediaBox, to: context.cgContext)
+      }
+      if let png = image.pngData() { pages.append(FlutterStandardTypedData(bytes: png)) }
+    }
+    return pages.isEmpty ? nil : pages
   }
 
   private func topViewController() -> UIViewController? {

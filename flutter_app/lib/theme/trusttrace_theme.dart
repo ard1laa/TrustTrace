@@ -31,6 +31,7 @@ class TrustTraceTheme {
   /// Normalize role strings consistently across the entire app
   static String normalizeRole(dynamic rawRole) {
     final r = (rawRole ?? 'student').toString().trim().toLowerCase();
+    if (r == 'operator') return 'operator';
     if (r == 'admin' ||
         r == 'university' ||
         r == 'issuer' ||

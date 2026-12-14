@@ -35,7 +35,7 @@ function ProofViewer({ request, onClose }) {
   );
 }
 
-// Recruiter and staff accounts waiting for a registrar decision.
+// Recruiter and staff accounts waiting for a decision (recruiters: Platform Operator only; the server filters the list).
 export default function AccessRequestsPanel({ requests = [], onReview }) {
   const [viewing, setViewing] = useState(null);
   const [busy, setBusy] = useState('');

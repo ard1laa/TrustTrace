@@ -18,6 +18,26 @@ import {
 
 const LIFECYCLE_STEPS = ['Draft', 'Signed', 'Anchored', 'Locked'];
 
+// The Besu status layer (Stage 7), reported separately from the signature.
+function chainLabel(bc) {
+  if (!bc) return '—';
+  switch (bc.status) {
+    case 'registered':
+      return `${bc.onChainStatus === 'revoked' ? 'Revoked on-chain' : bc.hashMatches && bc.institutionMatches ? 'Registered on-chain' : 'Differs from the on-chain record'}${bc.blockNumber != null ? ` · block ${bc.blockNumber}` : ''}${bc.txHash ? ` · ${bc.txHash.slice(0, 10)}…` : ''}`;
+    case 'pending':
+      return 'Registration pending (not yet confirmed)';
+    case 'not_registered':
+      return 'Not registered on-chain';
+    case 'unavailable':
+    case 'timeout':
+      return 'Blockchain unavailable — status not checked';
+    case 'not_applicable':
+      return 'Not applicable (legacy credential)';
+    default:
+      return 'Blockchain layer off';
+  }
+}
+
 export default function CryptographicProofModal({
   isOpen,
   onClose,
@@ -211,7 +231,7 @@ export default function CryptographicProofModal({
                         className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border border-amber-500/40 text-amber-700 dark:text-amber-400 hover:bg-amber-500/10"
                       >
                         <ArrowRightLeft className="w-3.5 h-3.5" />
-                        <span>Try Transfer (ERC-5192)</span>
+                        <span>Try Transfer (Soulbound)</span>
                       </button>
                     )}
                   </div>
@@ -220,15 +240,25 @@ export default function CryptographicProofModal({
                 {/* Identifiers & Hashes */}
                 <div className="p-3.5 rounded-xl bg-[#F4F2EE]/60 dark:bg-[#0D1117] border border-[#E0DFDC] dark:border-[#30363D] space-y-2 text-xs font-mono">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#666666] dark:text-[#8B949E]">Holder DID:</span>
-                    <span className="truncate text-[#191919] dark:text-white">{credential.studentDid}</span>
+                    <span className="text-[#666666] dark:text-[#8B949E]">Subject:</span>
+                    <span className="truncate text-[#191919] dark:text-white">{credential.verifiableCredential?.credentialSubject?.id || credential.studentDid || '—'}</span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[#666666] dark:text-[#8B949E]">Issuer DID:</span>
                     <span className="truncate text-[#191919] dark:text-white">{steps?.step2_didResolution?.issuerDid}</span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#666666] dark:text-[#8B949E]">IPFS CID:</span>
+                    <span className="text-[#666666] dark:text-[#8B949E]">Blockchain:</span>
+                    <span className="truncate text-[#191919] dark:text-white">{chainLabel(v?.blockchain)}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#666666] dark:text-[#8B949E]">Signing key:</span>
+                    <span className="truncate text-[#191919] dark:text-white">
+                      {steps?.step2_didResolution?.legacy ? 'Legacy shared registrar key (verification only)' : steps?.step2_didResolution?.keyId || '—'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#666666] dark:text-[#8B949E]" title="Content identifier computed locally. Credentials are never published to IPFS (Stage 6).">IPFS CID (not published):</span>
                     <div className="flex items-center gap-1.5 min-w-0">
                       <span className="truncate text-[#0A66C2] dark:text-[#58A6FF]">ipfs://{credential.ipfsCid}</span>
                       <button onClick={() => handleCopy(credential.ipfsCid, 'cid')}>

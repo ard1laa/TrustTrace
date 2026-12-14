@@ -139,3 +139,24 @@ export function verifyCredentialSignature(claim, rHex, sHex, publicKey) {
     return { valid: false, hash: `0x${hash}` };
   }
 }
+
+// ECDSA P-256 check of a SHA-256 digest (hex) against r, s and a public key
+// point {x, y}. Used for Credential v2 (each institution's own key).
+export function verifyDigest(hashHex, rHex, sHex, publicKey) {
+  try {
+    const r = BigInt('0x' + String(rHex).replace(/^0x/, ''));
+    const s = BigInt('0x' + String(sHex).replace(/^0x/, ''));
+    if (!publicKey || r <= 0n || r >= N || s <= 0n || s >= N) return false;
+    const w = inv(s, N);
+    const z = mod(BigInt('0x' + String(hashHex).replace(/^0x/, '')), N);
+    const X = add(mul(mod(z * w, N), G), mul(mod(r * w, N), publicKey));
+    return Boolean(X) && mod(X.x, N) === r;
+  } catch {
+    return false;
+  }
+}
+
+export function pointFromHex(hex) {
+  const h = String(hex || '').replace(/^0x/, '');
+  return h.length === 130 && h.startsWith('04') ? { x: BigInt('0x' + h.slice(2, 66)), y: BigInt('0x' + h.slice(66)) } : null;
+}

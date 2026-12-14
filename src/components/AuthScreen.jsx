@@ -34,8 +34,50 @@ const STEPS = {
 
 const EMPTY_FORM = {
   name: '', email: '', password: '', university: '', studentId: '', fieldOfStudy: '',
-  companyName: '', jobTitle: '', companyWebsite: '', companyRegId: '', departmentRole: ''
+  companyName: '', jobTitle: '', companyWebsite: '', companyRegId: '', departmentRole: '',
+  institutionCategory: '', institutionId: '', institutionRequestName: ''
 };
+
+// "My institution is not listed" in the institution dropdown.
+const NOT_LISTED = '__not_listed__';
+
+// IPTA/IPTS, then an institution from the registry, or a request for a new one.
+function InstitutionFields({ form, set, institutions, loading, label }) {
+  const notListed = form.institutionId === NOT_LISTED;
+  return (
+    <>
+      <Field label="Institution category">
+        <select required value={form.institutionCategory} onChange={set('institutionCategory')} className="linkedin-input">
+          <option value="">Choose IPTA or IPTS</option>
+          <option value="IPTA">IPTA — public university</option>
+          <option value="IPTS">IPTS — private university or college</option>
+        </select>
+      </Field>
+      <Field label={label}>
+        <select
+          required
+          disabled={!form.institutionCategory || loading}
+          value={form.institutionId}
+          onChange={set('institutionId')}
+          className="linkedin-input"
+        >
+          <option value="">{loading ? 'Loading…' : form.institutionCategory ? 'Choose your institution' : 'Choose a category first'}</option>
+          {institutions.map((i) => (
+            <option key={i.id} value={i.id}>
+              {i.name}
+            </option>
+          ))}
+          {form.institutionCategory && <option value={NOT_LISTED}>My institution is not listed</option>}
+        </select>
+      </Field>
+      {notListed && (
+        <Field label="Institution name" hint="We'll send a request to the TrustTrace Platform Operator. Your account works while it is reviewed.">
+          <input required placeholder="Full official name" value={form.institutionRequestName} onChange={set('institutionRequestName')} className="linkedin-input" />
+        </Field>
+      )}
+    </>
+  );
+}
 
 // The label wraps its input so screen readers (and tests) associate them.
 function Field({ label, hint, children }) {
@@ -116,13 +158,13 @@ export default function AuthScreen({ authRoute = '/login', setAuthRoute, themeMo
   const [error, setError] = useState('');
   const [providers, setProviders] = useState(null);
   const [devOpen, setDevOpen] = useState(Boolean(getDeveloperToken()));
-  // A Google/Apple identity waiting for the rest of sign-up: { provider, idToken, profile }.
+  // A Google identity waiting for the rest of sign-up: { provider, idToken, profile }.
   const [pendingSocial, setPendingSocial] = useState(null);
   const [notice, setNotice] = useState('');
   const taps = useRef({ count: 0, last: 0 });
 
   useEffect(() => {
-    apiJson('/api/auth/providers').then(setProviders).catch(() => setProviders({ google: { enabled: false }, apple: { enabled: false } }));
+    apiJson('/api/auth/providers').then(setProviders).catch(() => setProviders({ google: { enabled: false } }));
   }, []);
 
   useEffect(() => {
@@ -136,11 +178,108 @@ export default function AuthScreen({ authRoute = '/login', setAuthRoute, themeMo
   const emailInfo = classifyEmail(form.email, role);
   const needsProof = role !== 'student' && !emailInfo.institutional;
 
-  const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e?.target ? e.target.value : e }));
+  const set = (key) => (e) =>
+    setForm((f) => {
+      const value = e?.target ? e.target.value : e;
+      // A new category clears the institution chosen from the previous list.
+      return key === 'institutionCategory' ? { ...f, institutionCategory: value, institutionId: '', institutionRequestName: '' } : { ...f, [key]: value };
+    });
+
+  // Approved institutions for the chosen category (the registry is public).
+  const [institutions, setInstitutions] = useState([]);
+  const [institutionsLoading, setInstitutionsLoading] = useState(false);
+  useEffect(() => {
+    if (!form.institutionCategory) return setInstitutions([]);
+    let cancelled = false;
+    setInstitutionsLoading(true);
+    apiJson(`/api/institutions?category=${form.institutionCategory}`)
+      .then((d) => !cancelled && setInstitutions(d.institutions || []))
+      .catch(() => !cancelled && setInstitutions([]))
+      .finally(() => !cancelled && setInstitutionsLoading(false));
+    return () => {
+      cancelled = true;
+    };
+  }, [form.institutionCategory]);
+  const institutionProblem = () => {
+    if (!form.institutionCategory) return 'Choose IPTA or IPTS.';
+    if (!form.institutionId) return 'Choose your institution.';
+    if (form.institutionId === NOT_LISTED && form.institutionRequestName.trim().length < 3) return 'Enter the full name of your institution.';
+    return '';
+  };
 
   const finishAuth = (data) => {
+    // An email that already has credentials waiting must be confirmed first (no session yet).
+    if (data.verificationRequired) {
+      setVerifySent(data.message);
+      return;
+    }
     if (data.developerToken) setDeveloperToken(data.developerToken);
     onAuthSuccess(data.user, data.token, data.message);
+  };
+
+  // Emailed claim link: /#claimEmail=…&claimToken=… (older emails used ?…) —
+  // read once, then removed from the address bar so the token doesn't stay in
+  // the browser history. A fragment is never sent to servers or in Referer headers.
+  const [claim] = useState(() => {
+    try {
+      const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+      const q = hash.get('claimToken') ? hash : new URLSearchParams(window.location.search);
+      const email = q.get('claimEmail');
+      const token = q.get('claimToken');
+      if (!email || !token) return null;
+      window.history.replaceState({}, '', window.location.pathname);
+      return { email, token };
+    } catch {
+      return null;
+    }
+  });
+  const [verifySent, setVerifySent] = useState('');
+  // Emailed sign-up confirmation link: /#verifySignup=… — read once and removed
+  // from the address bar. Finishing it needs the password chosen at sign-up.
+  const [signupToken] = useState(() => {
+    try {
+      const token = new URLSearchParams(window.location.hash.replace(/^#/, '')).get('verifySignup');
+      if (!token) return null;
+      window.history.replaceState({}, '', window.location.pathname);
+      return token;
+    } catch {
+      return null;
+    }
+  });
+  const linkFlow = Boolean(claim || signupToken);
+
+  const submitSignupConfirm = async (e) => {
+    e.preventDefault();
+    setError('');
+    if (!form.password) return setError('Enter the password you chose when you signed up.');
+    setLoading('form');
+    try {
+      const data = await apiJson('/api/auth/register/confirm', { method: 'POST', body: { token: signupToken, password: form.password } });
+      finishAuth(data);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading('');
+    }
+  };
+
+  const submitClaim = async (e) => {
+    e.preventDefault();
+    setError('');
+    if (!form.name.trim()) return setError('Enter your full name.');
+    if (form.password.length < 8) return setError('Password must be at least 8 characters.');
+    setLoading('form');
+    try {
+      const data = await apiJson('/api/auth/claim/verify', {
+        method: 'POST',
+        body: { email: claim.email, token: claim.token, name: form.name, password: form.password }
+      });
+      finishAuth(data);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading('');
+    }
   };
 
   // Hidden developer gesture: tap the version label 7 times within 4 seconds.
@@ -163,19 +302,33 @@ export default function AuthScreen({ authRoute = '/login', setAuthRoute, themeMo
     }
     if (current === 'Your studies') {
       if (!form.fieldOfStudy) return 'Choose your programme.';
-      if (!form.university.trim()) return 'Enter your university.';
+      const problem = institutionProblem();
+      if (problem) return problem;
     }
     if (current === 'Company' && !form.companyName.trim()) return 'Enter your company name.';
-    if (current === 'Institution' && !form.university.trim()) return 'Enter your institution.';
+    if (current === 'Institution') {
+      const problem = institutionProblem();
+      if (problem) return problem;
+    }
     if (current === 'Verification' && needsProof && !proof) return `Attach your ${role === 'admin' ? 'staff' : 'corporate'} ID to continue.`;
     return '';
   };
 
-  const registrationBody = () => ({
-    ...form,
-    role,
-    verificationProof: proof ? { dataUrl: proof.dataUrl, fileName: proof.fileName } : undefined
-  });
+  const registrationBody = () => {
+    const { institutionCategory, institutionId, institutionRequestName, ...rest } = form;
+    const needsInstitution = role === 'student' || role === 'admin';
+    const notListed = institutionId === NOT_LISTED;
+    return {
+      ...rest,
+      role,
+      ...(needsInstitution
+        ? notListed
+          ? { institutionRequest: { name: institutionRequestName.trim(), category: institutionCategory }, university: institutionRequestName.trim() }
+          : { institutionId, university: institutions.find((i) => i.id === institutionId)?.name || '' }
+        : { university: '' }),
+      verificationProof: proof ? { dataUrl: proof.dataUrl, fileName: proof.fileName } : undefined
+    };
+  };
 
   const submit = async (e) => {
     e.preventDefault();
@@ -200,7 +353,7 @@ export default function AuthScreen({ authRoute = '/login', setAuthRoute, themeMo
     }
   };
 
-  // Finish sign-up with a Google/Apple identity and the wizard's answers.
+  // Finish sign-up with a Google identity and the wizard's answers.
   const completeSocialSignup = async (provider, idToken) => {
     setLoading(provider);
     setError('');
@@ -211,7 +364,7 @@ export default function AuthScreen({ authRoute = '/login', setAuthRoute, themeMo
       });
       finishAuth(data);
     } catch (err) {
-      const label = provider === 'google' ? 'Google' : 'Apple';
+      const label = 'Google';
       setError(
         /expired/i.test(err.message)
           ? `Your ${label} sign-in timed out while you filled in the form. Go back to the first step and choose ${label} again — your answers are kept.`
@@ -224,7 +377,7 @@ export default function AuthScreen({ authRoute = '/login', setAuthRoute, themeMo
 
   const handleProviderToken = useCallback(
     async (provider, idToken, extra = {}) => {
-      const label = provider === 'google' ? 'Google' : 'Apple';
+      const label = 'Google';
       setError('');
       setNotice('');
       // Re-authenticating after a timeout on the last step: finish straight away.
@@ -255,17 +408,6 @@ export default function AuthScreen({ authRoute = '/login', setAuthRoute, themeMo
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [role, form, proof, onAuthSuccess, setAuthRoute, isRegister, pendingSocial, isLastStep]
   );
-
-  // Apple's redirect fallback (when pop-ups are blocked) lands on /?appleIdToken=…
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const appleToken = params.get('appleIdToken');
-    if (!appleToken) return;
-    params.delete('appleIdToken');
-    window.history.replaceState({}, '', `${window.location.pathname}${params.size ? `?${params}` : ''}`);
-    handleProviderToken('apple', appleToken, {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   // Fills the form with the demo account, then signs in with the developer token.
   const pickDemo = async (account) => {
@@ -371,7 +513,7 @@ export default function AuthScreen({ authRoute = '/login', setAuthRoute, themeMo
             {pendingSocial ? (
               <p className="text-[11px] text-[#666666] dark:text-[#8B949E] flex gap-1.5">
                 <BadgeCheck className="w-3.5 h-3.5 shrink-0 mt-px text-emerald-600" />
-                Verified by {pendingSocial.provider === 'google' ? 'Google' : 'Apple'} — no password needed. You can add one later in your profile.
+                Verified by Google — no password needed. You can add one later in your profile.
               </p>
             ) : (
               passwordField
@@ -382,10 +524,8 @@ export default function AuthScreen({ authRoute = '/login', setAuthRoute, themeMo
         return (
           <div className="space-y-3">
             <FieldSelect value={form.fieldOfStudy} onChange={set('fieldOfStudy')} required label="Programme" />
-            <Field label="University">
-              <input required placeholder="e.g. Universiti Teknologi Malaysia" value={form.university} onChange={set('university')} className="linkedin-input" />
-            </Field>
-            <Field label="Student ID" hint="Optional — shown to recruiters who verify you.">
+            <InstitutionFields form={form} set={set} institutions={institutions} loading={institutionsLoading} label="University" />
+            <Field label="Student ID" hint="Optional — included on credentials issued to you.">
               <input placeholder="e.g. A21EC0001" value={form.studentId} onChange={set('studentId')} className="linkedin-input font-mono" />
             </Field>
           </div>
@@ -414,9 +554,7 @@ export default function AuthScreen({ authRoute = '/login', setAuthRoute, themeMo
       case 'Institution':
         return (
           <div className="space-y-3">
-            <Field label="Institution">
-              <input required placeholder="e.g. Universiti Malaya" value={form.university} onChange={set('university')} className="linkedin-input" />
-            </Field>
+            <InstitutionFields form={form} set={set} institutions={institutions} loading={institutionsLoading} label="Institution" />
             <Field label="Department or role">
               <input placeholder="Office of the Registrar" value={form.departmentRole} onChange={set('departmentRole')} className="linkedin-input" />
             </Field>
@@ -471,14 +609,14 @@ export default function AuthScreen({ authRoute = '/login', setAuthRoute, themeMo
       <main className="flex-1 flex items-start sm:items-center justify-center px-4 py-8 sm:py-12">
         <div className="w-full max-w-[420px] space-y-4 animate-scale-in">
           <div className="text-center space-y-1.5 pb-1">
-            <h1 className="text-[26px] leading-tight font-bold tracking-tight">{isRegister ? 'Create your account' : 'Welcome back'}</h1>
+            <h1 className="text-[26px] leading-tight font-bold tracking-tight">{linkFlow ? 'Confirm your email' : isRegister ? 'Create your account' : 'Welcome back'}</h1>
             <p className="text-sm text-[#666666] dark:text-[#8B949E]">
-              {isRegister ? 'Verified credentials, mapped to the skills that matter.' : 'Sign in to your wallet or portal.'}
+              {claim ? 'Confirm this address is yours to claim your credentials.' : signupToken ? 'One last step to finish creating your account.' : isRegister ? 'Verified credentials, mapped to the skills that matter.' : 'Sign in to your wallet or portal.'}
             </p>
           </div>
 
           <div className="linkedin-card p-5 sm:p-7 space-y-5">
-            {isRegister && <Stepper steps={steps} current={step} />}
+            {isRegister && !linkFlow && <Stepper steps={steps} current={step} />}
 
             {error && (
               <div role="alert" className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/60 text-red-700 dark:text-red-300 text-xs flex gap-2">
@@ -501,10 +639,45 @@ export default function AuthScreen({ authRoute = '/login', setAuthRoute, themeMo
               </div>
             )}
 
-            {!isRegister && (
+            {verifySent && !linkFlow && (
+              <div role="status" className="p-3 rounded-xl bg-[#EBF3FB] dark:bg-[#0A66C2]/15 border border-[#0A66C2]/25 text-xs flex gap-2 items-start">
+                <BadgeCheck className="w-4 h-4 shrink-0 mt-px text-[#0A66C2] dark:text-[#58A6FF]" />
+                <span className="flex-1">{verifySent}</span>
+              </div>
+            )}
+
+            {!isRegister && !linkFlow && (
               <SocialAuthButtons providers={providers} isDark={isDark} disabled={Boolean(loading)} onToken={handleProviderToken} onError={setError} mode="signin" dividerLabel="or sign in with email" />
             )}
 
+            {claim ? (
+              <form onSubmit={submitClaim} className="space-y-4" noValidate>
+                <div role="status" className="p-3 rounded-xl bg-[#EBF3FB] dark:bg-[#0A66C2]/15 border border-[#0A66C2]/25 text-xs flex gap-2 items-start">
+                  <BadgeCheck className="w-4 h-4 shrink-0 mt-px text-[#0A66C2] dark:text-[#58A6FF]" />
+                  <span className="flex-1">
+                    Credentials have been issued to <b>{claim.email}</b>. Choose your name and password to confirm this address is yours and add them to your wallet.
+                  </span>
+                </div>
+                <Field label="Full name">
+                  <input required autoComplete="name" value={form.name} onChange={set('name')} className="linkedin-input" />
+                </Field>
+                {passwordField}
+                <button type="submit" disabled={Boolean(loading)} className="linkedin-btn-primary w-full h-11">
+                  {loading === 'form' ? <Loader2 className="w-4 h-4 animate-spin" /> : (<><Check className="w-4 h-4" /> Confirm and create account</>)}
+                </button>
+              </form>
+            ) : signupToken ? (
+              <form onSubmit={submitSignupConfirm} className="space-y-4" noValidate>
+                <div role="status" className="p-3 rounded-xl bg-[#EBF3FB] dark:bg-[#0A66C2]/15 border border-[#0A66C2]/25 text-xs flex gap-2 items-start">
+                  <BadgeCheck className="w-4 h-4 shrink-0 mt-px text-[#0A66C2] dark:text-[#58A6FF]" />
+                  <span className="flex-1">Enter the password you chose when you signed up to confirm this email address and finish creating your account.</span>
+                </div>
+                {passwordField}
+                <button type="submit" disabled={Boolean(loading)} className="linkedin-btn-primary w-full h-11">
+                  {loading === 'form' ? <Loader2 className="w-4 h-4 animate-spin" /> : (<><Check className="w-4 h-4" /> Confirm and create account</>)}
+                </button>
+              </form>
+            ) : (
             <form onSubmit={submit} className="space-y-4" noValidate={isRegister}>
               {isRegister ? (
                 <div key={`${role}-${step}`} className="animate-fade-in">
@@ -544,8 +717,9 @@ export default function AuthScreen({ authRoute = '/login', setAuthRoute, themeMo
                 </button>
               </div>
             </form>
+            )}
 
-            {isRegister && step === 0 && (!pendingSocial || /timed out/.test(error)) && (
+            {isRegister && !linkFlow && step === 0 && (!pendingSocial || /timed out/.test(error)) && (
               <SocialAuthButtons
                 providers={providers}
                 isDark={isDark}
@@ -558,12 +732,14 @@ export default function AuthScreen({ authRoute = '/login', setAuthRoute, themeMo
               />
             )}
 
+            {!linkFlow && (
             <p className="text-center text-xs text-[#666666] dark:text-[#8B949E]">
               {isRegister ? 'Already on TrustTrace?' : 'New to TrustTrace?'}{' '}
               <button type="button" onClick={() => goto(isRegister ? '/login' : '/register')} className="font-semibold text-[#0A66C2] dark:text-[#58A6FF] hover:underline">
                 {isRegister ? 'Sign in' : 'Create an account'}
               </button>
             </p>
+            )}
           </div>
 
           <DeveloperPanel

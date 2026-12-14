@@ -9,6 +9,7 @@ import '../core/skill_taxonomy.dart';
 import '../services/api_service.dart';
 import '../theme/trusttrace_theme.dart';
 import '../widgets/common.dart';
+import '../widgets/original_viewer.dart';
 import '../widgets/skill_graph.dart';
 import '../widgets/skill_radar.dart';
 import 'document_camera_screen.dart';
@@ -134,6 +135,11 @@ class StudentWalletScreen extends StatelessWidget {
                         offline: offline,
                         onQr: () => _showQr(context, mine[i]),
                         onTogglePrivacy: () => _mutate(context, () => ApiService.togglePrivacy('${mine[i]['id']}', mine[i]['isPublic'] == false)),
+                        onOriginal: () async {
+                          await showOriginalViewer(context, mine[i]);
+                          await onRefresh(); // the sharing switch may have changed
+                        },
+                        onToggleOriginalSharing: () => _mutate(context, () => ApiService.setOriginalSharing('${mine[i]['id']}', !_originalShared(mine[i]))),
                         onDelete: () => _confirmDelete(context, mine[i]),
                       ),
                     ],
@@ -179,6 +185,8 @@ class StudentWalletScreen extends StatelessWidget {
   }
 }
 
+bool _originalShared(Map<String, dynamic> cred) => cred['original'] is Map && (cred['original'] as Map)['sharedWithRecruiters'] == true;
+
 class _CredentialTile extends StatelessWidget {
   final Map<String, dynamic> cred;
   final FieldOfStudy field;
@@ -186,7 +194,18 @@ class _CredentialTile extends StatelessWidget {
   final VoidCallback onQr;
   final VoidCallback onTogglePrivacy;
   final VoidCallback onDelete;
-  const _CredentialTile({required this.cred, required this.field, required this.offline, required this.onQr, required this.onTogglePrivacy, required this.onDelete});
+  final VoidCallback onOriginal;
+  final VoidCallback onToggleOriginalSharing;
+  const _CredentialTile({
+    required this.cred,
+    required this.field,
+    required this.offline,
+    required this.onQr,
+    required this.onTogglePrivacy,
+    required this.onDelete,
+    required this.onOriginal,
+    required this.onToggleOriginalSharing,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -237,6 +256,19 @@ class _CredentialTile extends StatelessWidget {
               icon: Icon(isPublic ? Icons.visibility_outlined : Icons.visibility_off_outlined, size: 16),
               label: Text(isPublic ? 'Public' : 'Private', style: const TextStyle(fontSize: 12.5)),
             ),
+            // The original uploaded file (Stage 4): view it, and choose whether recruiters may.
+            if (hasViewableOriginal(cred)) ...[
+              TextButton.icon(
+                onPressed: offline ? null : onOriginal,
+                icon: const Icon(Icons.description_outlined, size: 16),
+                label: const Text('Original', style: TextStyle(fontSize: 12.5)),
+              ),
+              TextButton.icon(
+                onPressed: offline ? null : onToggleOriginalSharing,
+                icon: Icon(_originalShared(cred) ? Icons.group_outlined : Icons.lock_outline, size: 16),
+                label: Text(_originalShared(cred) ? 'Original shared' : 'Original private', style: const TextStyle(fontSize: 12.5)),
+              ),
+            ],
             IconButton(
               tooltip: 'Delete',
               onPressed: offline ? null : onDelete,
@@ -583,6 +615,8 @@ class _UploadSheetState extends State<_UploadSheet> {
                 'pass' => Icons.check_circle_rounded,
                 'warn' => Icons.error_rounded,
                 'inconclusive' => Icons.help_rounded,
+                // An optional check that didn't run (e.g. the online look-up is off).
+                'skipped' => Icons.remove_circle_outline_rounded,
                 _ => Icons.cancel_rounded,
               },
               size: 17,
@@ -590,6 +624,7 @@ class _UploadSheetState extends State<_UploadSheet> {
                 'pass' => TrustTraceTheme.successGreen,
                 'warn' => TrustTraceTheme.warningAmber,
                 'inconclusive' => const Color(0xFF64748B),
+                'skipped' => const Color(0xFF94A3B8),
                 _ => TrustTraceTheme.dangerRed,
               },
             ),
@@ -881,9 +916,9 @@ class _ErrorBox extends StatelessWidget {
 }
 
 
-/// Share sheet. "Quick scan" shows a short link QR (sparse, scans from across a
-/// booth; needs the recruiter to be online). "Offline QR" embeds the signed
-/// claims, built from cached data, so it works with no connection at all.
+/// Share sheet: a short link QR (sparse, scans from across a booth). Each link
+/// is issued by the server and expires after 30 days. The older "Offline QR"
+/// embedded the student ID, so it is no longer offered.
 class ShareQrSheet extends StatefulWidget {
   final Map<String, dynamic> student;
   final Map<String, dynamic>? credential;
@@ -894,18 +929,57 @@ class ShareQrSheet extends StatefulWidget {
   State<ShareQrSheet> createState() => _ShareQrSheetState();
 }
 
+/// "Quick scan": a short link (sparse, scans from across a booth; the
+/// recruiter needs a connection). "Offline QR": the signed Credential v2 data
+/// itself (no name, student ID or email) — checked on the scanning device even
+/// without a connection; live status is added when it is online.
 class _ShareQrSheetState extends State<ShareQrSheet> {
+  String? _code;
+  String? _expiresAt;
+  String? _error;
   bool _offline = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final res = await ApiService.createShareLink(credentialId: widget.credential == null ? null : '${widget.credential!['id']}');
+    // Booth mode: the Mac's current Wi-Fi address for the QR (guests' phones).
+    if (res.ok) await ApiService.refreshNetworkInfo();
+    if (!mounted) return;
+    setState(() {
+      if (res.ok) {
+        _code = '${res.data['code']}';
+        _expiresAt = '${res.data['expiresAt']}';
+      } else {
+        _error = res.offline ? 'You\'re offline. Connect to the internet to create a share link.' : (res.error ?? 'Could not create a share link.');
+      }
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
     final cred = widget.credential;
-    final code = '${(cred ?? widget.student)['shareCode'] ?? ''}';
-    final quick = code.isNotEmpty && !_offline;
-    final payload = quick ? null : buildPortfolioPayload(widget.student, cred == null ? widget.credentials : [cred]);
-    final url = quick ? shareLink(ApiService.webOrigin, code) : encodePortfolioUrl(payload!, ApiService.webOrigin);
-    final count = payload == null ? 0 : (payload['c'] as List).length;
+    final quickUrl = _code == null ? null : shareLink(ApiService.shareOrigin, _code!);
+    OfflineQr offlineQr;
+    try {
+      offlineQr = buildOfflineQr(cred == null ? widget.credentials : [cred], ApiService.shareOrigin);
+    } catch (_) {
+      offlineQr = const OfflineQr('', 0, 0);
+    }
+    final url = _offline ? (offlineQr.url.isEmpty ? null : offlineQr.url) : quickUrl;
+    final expires = DateTime.tryParse(_expiresAt ?? '')?.toLocal();
     final hint = Theme.of(context).hintColor;
+    final offlineText = offlineQr.count > 0
+        ? 'Contains ${offlineQr.count} signed credential${offlineQr.count == 1 ? '' : 's'}${offlineQr.total > offlineQr.count ? ' (your ${offlineQr.count} most recent of ${offlineQr.total})' : ''}, checked on the scanning device even without internet. No name, student ID or email is included. Revocation is checked only when the scanner is online.'
+        : cred == null
+            ? 'No issued credentials in the current format yet — use Quick scan.'
+            : (cred['state'] != 'Locked' || cred['isPublic'] == false)
+                ? 'Only issued, public credentials can go into an Offline QR — use Quick scan.'
+                : 'This credential was issued before the current signing format, so it can only be shared with Quick scan.';
 
     return SafeArea(
       child: SingleChildScrollView(
@@ -913,53 +987,60 @@ class _ShareQrSheetState extends State<ShareQrSheet> {
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           Text(cred == null ? 'Your portfolio' : '${cred['achievementTitle']}',
               textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 12),
+          SegmentedButton<bool>(
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment(value: false, icon: Icon(Icons.bolt_rounded, size: 16), label: Text('Quick scan')),
+              ButtonSegment(value: true, icon: Icon(Icons.wifi_off_rounded, size: 16), label: Text('Offline QR')),
+            ],
+            selected: {_offline},
+            onSelectionChanged: (s) => setState(() => _offline = s.first),
+          ),
           const SizedBox(height: 14),
-          if (code.isNotEmpty) ...[
-            SegmentedButton<bool>(
-              showSelectedIcon: false,
-              segments: const [
-                ButtonSegment(value: false, icon: Icon(Icons.bolt_rounded, size: 16), label: Text('Quick scan')),
-                ButtonSegment(value: true, icon: Icon(Icons.wifi_off_rounded, size: 16), label: Text('Offline QR')),
-              ],
-              selected: {_offline},
-              onSelectionChanged: (v) => setState(() => _offline = v.first),
-            ),
-            const SizedBox(height: 14),
-          ],
           AnimatedSwitcher(
             duration: const Duration(milliseconds: 220),
             child: Container(
-              key: ValueKey(url),
+              key: ValueKey(url ?? _error ?? 'loading'),
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
                 color: Colors.white,
                 borderRadius: BorderRadius.circular(18),
                 boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.08), blurRadius: 18, offset: const Offset(0, 6))],
               ),
-              child: QrImageView(
-                data: url,
-                size: 240,
-                errorCorrectionLevel: quick ? QrErrorCorrectLevel.M : QrErrorCorrectLevel.L,
-                backgroundColor: Colors.white,
-              ),
+              child: url == null
+                  ? SizedBox(
+                      width: 240,
+                      height: 240,
+                      child: Center(
+                          child: _offline
+                              ? Icon(Icons.qr_code_2_rounded, color: hint, size: 40)
+                              : _error == null
+                                  ? const CircularProgressIndicator()
+                                  : Icon(Icons.wifi_off_rounded, color: hint, size: 40)),
+                    )
+                  // The denser Offline QR uses low error correction so it stays scannable.
+                  : QrImageView(data: url, size: 240, errorCorrectionLevel: _offline ? QrErrorCorrectLevel.L : QrErrorCorrectLevel.M, backgroundColor: Colors.white),
             ),
           ),
           const SizedBox(height: 14),
           Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Icon(quick ? Icons.bolt_rounded : Icons.wifi_off_rounded, size: 18, color: TrustTraceTheme.linkedInBlue),
+            Icon(_offline ? Icons.wifi_off_rounded : Icons.bolt_rounded, size: 18, color: TrustTraceTheme.linkedInBlue),
             const SizedBox(width: 8),
             Expanded(
               child: Text(
-                quick
-                    ? 'Scans instantly, even from a distance. The recruiter\'s device downloads your signed credentials and checks every signature.'
-                    : count > 0
-                        ? 'Contains $count signed credential${count == 1 ? '' : 's'} a recruiter can verify offline.'
-                        : 'No public, minted credentials yet — this QR links to your profile only.',
+                _offline
+                    ? offlineText
+                    : _error ??
+                    (url == null
+                        ? 'Creating a secure share link…'
+                        : 'Scans instantly, even from a distance. The recruiter\'s device downloads your signed credentials and checks every signature.'
+                            '${expires == null ? '' : ' This link expires on ${expires.day}/${expires.month}/${expires.year}.'}'),
                 style: const TextStyle(fontSize: 12.5),
               ),
             ),
           ]),
-          if (quick) ...[
+          if (url != null && !_offline) ...[
             const SizedBox(height: 10),
             SelectableText(url.replaceFirst(RegExp(r'^https?://'), ''), style: TextStyle(fontSize: 12, color: hint, fontFamily: 'Menlo')),
           ],

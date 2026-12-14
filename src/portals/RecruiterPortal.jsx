@@ -1,5 +1,5 @@
 import { apiFetch } from '../lib/api.js';
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
   Briefcase,
   ShieldCheck,
@@ -16,8 +16,10 @@ import {
   SlidersHorizontal,
   ArrowUpRight,
   XCircle,
-  Loader2
+  Loader2,
+  FileText
 } from 'lucide-react';
+import OriginalViewerModal from '../components/OriginalViewerModal.jsx';
 import LiveQRScanner, { decodeQrFromImageFile } from '../components/LiveQRScanner.jsx';
 import D3CompetencyGraph from '../components/D3CompetencyGraph.jsx';
 import CompetencyRadarChart from '../components/CompetencyRadarChart.jsx';
@@ -25,7 +27,7 @@ import VerificationResultView from '../components/VerificationResultView.jsx';
 import Avatar from '../components/Avatar.jsx';
 import { FIELDS, resolveField, axisForCredential, axisColor } from '../../shared/skillTaxonomy.js';
 import { CredentialTags } from '../components/CredentialTags.jsx';
-import { decodePortfolioText, extractShareCode } from '../lib/portfolioQr.js';
+import { decodeOfflineQr, isRetiredOfflineQr, extractShareCode } from '../lib/portfolioQr.js';
 import { verifyScannedText } from '../lib/verification.js';
 
 const fieldLabelOf = (user) => resolveField(user?.fieldOfStudy || user?.program).label;
@@ -62,6 +64,29 @@ export default function RecruiterPortal({
   const [domainFilter, setDomainFilter] = useState('ALL');
   const [minScore, setMinScore] = useState(75);
   const [hasSearched, setHasSearched] = useState(false);
+  const [searchResults, setSearchResults] = useState([]);
+  // An original certificate file the candidate chose to share (Stage 4).
+  const [viewingOriginal, setViewingOriginal] = useState(null);
+
+  // The server only sends this recruiter's shortlisted students; candidates
+  // reached through a scan, lookup or search are remembered here.
+  const [found, setFound] = useState({ students: {}, credentials: {} });
+  const remember = useCallback((newStudents = [], newCreds = []) => {
+    setFound((prev) => ({
+      students: { ...prev.students, ...Object.fromEntries(newStudents.filter((s) => s?.id).map((s) => [s.id, s])) },
+      credentials: { ...prev.credentials, ...Object.fromEntries(newCreds.filter((c) => c?.id).map((c) => [c.id, c])) }
+    }));
+  }, []);
+  const knownStudents = useMemo(() => {
+    const byId = { ...found.students };
+    for (const s of students) byId[s.id] = s;
+    return Object.values(byId);
+  }, [students, found.students]);
+  const knownCredentials = useMemo(() => {
+    const byId = { ...found.credentials };
+    for (const c of credentials) byId[c.id] = c;
+    return Object.values(byId);
+  }, [credentials, found.credentials]);
 
   // Sync shortlist for this specific logged-in recruiter
   useEffect(() => {
@@ -85,30 +110,24 @@ export default function RecruiterPortal({
     }
   }, [initialSelectedCredential]);
 
-  // Support opening a direct portfolio share link (?student=...)
+  // Support opening a direct portfolio share link (?student=...): looked up on the server.
+  const urlLookupDone = useRef(false);
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || urlLookupDone.current) return;
     const params = new URLSearchParams(window.location.search);
     const stuParam = params.get('student') || params.get('did');
-    if (stuParam && students.length > 0 && !verifiedStudentId) {
-      const q = stuParam.trim().toLowerCase();
-      const matched = students.find(
-        (s) =>
-          s.id.toLowerCase() === q ||
-          (s.did && s.did.toLowerCase() === q) ||
-          (s.studentId && s.studentId.toLowerCase() === q)
-      );
-      if (matched) {
-        setVerifiedStudentId(matched.id);
-      }
+    if (stuParam && !verifiedStudentId) {
+      urlLookupDone.current = true;
+      runCandidateVerification(stuParam.trim());
     }
-  }, [students, verifiedStudentId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [verifiedStudentId]);
 
-  const activeStudent = students.find((s) => s.id === verifiedStudentId) || null;
+  const activeStudent = knownStudents.find((s) => s.id === verifiedStudentId) || null;
   const activeField = resolveField(activeStudent?.fieldOfStudy || activeStudent?.program);
 
   const studentPublicCreds = activeStudent
-    ? credentials.filter(
+    ? knownCredentials.filter(
         (c) => c.studentUserId === activeStudent.id && c.isPublic && c.state !== 'Draft'
       )
     : [];
@@ -177,7 +196,13 @@ export default function RecruiterPortal({
         if (onNotify) onNotify(data.error || 'Candidate or credential not found on ledger.');
         return;
       }
+      // A presented credential file that isn't (exactly) in the registry is never shown as verified.
+      if (data.registry && data.registry.status !== 'registered') {
+        onNotify?.(`${data.registry.label}. ${data.verification?.reason || ''}`.trim(), { tone: 'warn', duration: 8000 });
+        return;
+      }
 
+      remember(data.candidate ? [data.candidate] : [], [...(data.candidateCredentials || []), ...(data.credential ? [data.credential] : [])]);
       if (data.candidate) {
         setVerifiedStudentId(data.candidate.id);
       } else if (data.credential?.studentUserId) {
@@ -193,22 +218,31 @@ export default function RecruiterPortal({
 
       if (onNotify) {
         const name = data.candidate?.name || data.credential?.studentName || 'Candidate';
-        onNotify(`Verified ${name} (${data.verification?.latencyMs ?? 0.48} ms handshake)`);
+        if (data.verification?.overallValid === false) {
+          onNotify(`${name}: not valid — ${data.verification?.steps?.step5_tokenState?.statusLabel || 'check failed'}`, { tone: 'warn' });
+        } else {
+          onNotify(
+            `Verified ${name} (${data.verification?.latencyMs ?? 0.48} ms handshake)${
+              data.signingKey?.legacy ? ' — registered in TrustTrace; legacy signing key, confirmed by the online registry' : ''
+            }`
+          );
+        }
       }
     } catch (err) {
       if (onNotify) onNotify(navigator.onLine ? 'Verification failed: ' + err.message : "You're offline. Scan the candidate's TrustTrace QR to verify it on this device.");
     }
   };
 
-  // Every QR or link a candidate can share — short link (/v/<code>), Offline QR,
-  // or an older /verify?did= link — is verified the same way: signed
-  // credentials are checked on this device against the registrar's key, and
-  // revocation is read from the server when online.
+  // Every QR a candidate can share is verified on this device: a Quick-scan
+  // link (/v/<code>) fetches the shared credentials and checks each signature
+  // against its institution's key; an Offline QR (#tt2=) carries the signed
+  // credentials, checked here, with live status read from the registry when
+  // online.
   const verifyingRef = useRef(false);
   const handleDecodedQrString = async (rawText) => {
     const text = String(rawText || '').trim();
     if (!text || verifyingRef.current) return; // ignore repeat frames of the same code
-    const isLink = decodePortfolioText(text) || extractShareCode(text) || /^https?:\/\/.+\/verify\?/i.test(text);
+    const isLink = decodeOfflineQr(text) || isRetiredOfflineQr(text) || extractShareCode(text) || /^https?:\/\/.+\/verify\?/i.test(text);
     if (isLink) {
       verifyingRef.current = true;
       setVerifyBusy(true);
@@ -219,11 +253,12 @@ export default function RecruiterPortal({
           return;
         }
         setActiveTab('verify');
+        remember(result.holder?.id ? [result.holder] : [], result.mode === 'online' ? result.credentials : []);
         setVerifiedStudentId(result.holder?.id || '');
         setSelectedCred(null);
         setHandshakeInfo(result.latencyMs ? { latencyMs: result.latencyMs } : null);
         setScanResult(result);
-        onNotify?.(`${result.mode === 'offline' ? 'Checked offline' : 'Verified'}: ${result.holder?.name || 'candidate'}.`);
+        onNotify?.(result.mode === 'offline-qr' ? `Offline QR checked: ${result.credentials.length} credential${result.credentials.length === 1 ? '' : 's'}.` : `Verified: ${result.holder?.name || 'candidate'}.`);
       } finally {
         verifyingRef.current = false;
         setVerifyBusy(false);
@@ -277,41 +312,32 @@ export default function RecruiterPortal({
     if (e.target) e.target.value = '';
   };
 
-  // Compute Opt-In Talent Discovery Search Results (ONLY when hasSearched is true)
-  const optInStudents = students.filter((s) => s.visibleInTalentSearch !== false);
-  const searchResults = hasSearched
-    ? optInStudents.filter((stu) => {
-        const stuCreds = credentials.filter(
-          (c) => c.studentUserId === stu.id && c.isPublic && c.state === 'Locked'
-        );
-        const avgScore =
-          stuCreds.length > 0
-            ? Math.round(
-                stuCreds.reduce((sum, c) => sum + (Number(c.masteryScore) || 88), 0) /
-                  stuCreds.length
-              )
-            : 0;
-
-        // 1. Check search query (Student Name, University, Program, Student ID, or DID)
-        if (searchQuery.trim()) {
-          const q = searchQuery.trim().toLowerCase();
-          const matchText = `${stu.name} ${stu.university} ${fieldLabelOf(stu)} ${stu.headline || ''} ${stu.studentId} ${stu.did}`.toLowerCase();
-          if (!matchText.includes(q)) return false;
+  // Talent discovery: filtered on the server, which only returns students who
+  // opted in to recruiter search, with recruiter-level details.
+  useEffect(() => {
+    if (!hasSearched) return undefined;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const params = new URLSearchParams({ q: searchQuery.trim(), field: domainFilter, minScore: String(minScore) });
+        const res = await apiFetch(`/api/recruiter/search?${params}`);
+        const data = await res.json();
+        if (cancelled) return;
+        if (!res.ok) {
+          onNotify?.(data.error || 'Search failed.');
+          return;
         }
-
-        // 2. Field of study filter
-        if (domainFilter !== 'ALL') {
-          if (resolveField(stu.fieldOfStudy || stu.program).familyId !== domainFilter) return false;
-        }
-
-        // 3. Check Minimum Score filter (if student has credentials, or if minScore > 0)
-        if (stuCreds.length > 0 && avgScore < minScore) {
-          return false;
-        }
-
-        return true;
-      })
-    : [];
+        remember(data.students, data.credentials);
+        setSearchResults(data.students || []);
+      } catch (err) {
+        if (!cancelled) onNotify?.(err.message);
+      }
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [hasSearched, searchQuery, domainFilter, minScore, remember, onNotify]);
 
   return (
     <div className="space-y-5 pb-20 md:pb-10">
@@ -465,9 +491,11 @@ export default function RecruiterPortal({
                       <h2 className="font-bold text-base sm:text-lg text-[#191919] dark:text-white">
                         {activeStudent.name}
                       </h2>
-                      <span className="px-2 py-0.5 rounded text-xs font-mono font-semibold bg-[#EBF3FB] text-[#0A66C2] dark:bg-[#0A66C2]/20 dark:text-[#58A6FF]">
-                        {activeStudent.studentId}
-                      </span>
+                      {activeStudent.studentId && (
+                        <span className="px-2 py-0.5 rounded text-xs font-mono font-semibold bg-[#EBF3FB] text-[#0A66C2] dark:bg-[#0A66C2]/20 dark:text-[#58A6FF]">
+                          {activeStudent.studentId}
+                        </span>
+                      )}
                       <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
                         <ShieldCheck className="w-3.5 h-3.5" />
                         DID Verified ({handshakeInfo?.latencyMs ?? 0.42} ms)
@@ -479,9 +507,11 @@ export default function RecruiterPortal({
                         {activeField.label}
                         {activeStudent.university ? ` · ${activeStudent.university}` : ''}
                       </span>
-                      <span className="font-mono text-[11px] truncate max-w-xs">
-                        {activeStudent.did}
-                      </span>
+                      {activeStudent.did && (
+                        <span className="font-mono text-[11px] truncate max-w-xs">
+                          {activeStudent.did}
+                        </span>
+                      )}
                     </div>
                   </div>
 
@@ -610,6 +640,17 @@ export default function RecruiterPortal({
                                 <span>Share QR</span>
                               </button>
 
+                              {cred.original?.available && (
+                                <button
+                                  onClick={() => setViewingOriginal(cred)}
+                                  className="linkedin-btn-neutral text-xs py-1 px-2.5"
+                                  title="The candidate shared the original certificate file with recruiters"
+                                >
+                                  <FileText className="w-3.5 h-3.5 text-[#0A66C2]" />
+                                  <span>Original</span>
+                                </button>
+                              )}
+
                               <button
                                 onClick={() => onOpenProofModal(cred)}
                                 className="linkedin-btn-outline text-xs py-1 px-3"
@@ -636,7 +677,7 @@ export default function RecruiterPortal({
                     student={activeStudent}
                     field={activeField.id}
                     isDark={isDark}
-                    credentials={credentials.filter((c) => c.studentUserId === activeStudent.id)}
+                    credentials={knownCredentials.filter((c) => c.studentUserId === activeStudent.id)}
                     selectedCredId={selectedCred?.id}
                     onSelectCredential={(cred) => {
                       setSelectedCred(cred);
@@ -653,7 +694,7 @@ export default function RecruiterPortal({
                   </h2>
                   <CompetencyRadarChart
                     field={activeField.id}
-                    credentials={credentials.filter((c) => c.studentUserId === activeStudent.id)}
+                    credentials={knownCredentials.filter((c) => c.studentUserId === activeStudent.id)}
                     respectPrivacy={true}
                     isDark={isDark}
                   />
@@ -696,9 +737,9 @@ export default function RecruiterPortal({
           ) : (
             <div className="divide-y divide-[#E0DFDC] dark:divide-[#30363D]">
               {myShortlist.map((entry) => {
-                const stu = students.find((s) => s.id === entry.studentUserId);
+                const stu = knownStudents.find((s) => s.id === entry.studentUserId);
                 if (!stu) return null;
-                const stuCreds = credentials.filter(
+                const stuCreds = knownCredentials.filter(
                   (c) => c.studentUserId === stu.id && c.isPublic && c.state === 'Locked'
                 );
                 const avgScore =
@@ -719,9 +760,11 @@ export default function RecruiterPortal({
                         <span className="font-bold text-sm text-[#191919] dark:text-white">
                           {stu.name}
                         </span>
-                        <span className="px-2 py-0.5 rounded text-[11px] font-mono font-semibold bg-[#EBF3FB] text-[#0A66C2] dark:bg-[#0A66C2]/20 dark:text-[#58A6FF]">
-                          {stu.studentId}
-                        </span>
+                        {stu.studentId && (
+                          <span className="px-2 py-0.5 rounded text-[11px] font-mono font-semibold bg-[#EBF3FB] text-[#0A66C2] dark:bg-[#0A66C2]/20 dark:text-[#58A6FF]">
+                            {stu.studentId}
+                          </span>
+                        )}
                         <span
                           className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
                             entry.status === 'Shortlisted'
@@ -813,7 +856,7 @@ export default function RecruiterPortal({
               </label>
               <input
                 type="text"
-                placeholder="e.g., University, Jordan, STU-2026..."
+                placeholder="e.g., University, Jordan, Computer Science..."
                 value={searchQuery}
                 onChange={(e) => {
                   setSearchQuery(e.target.value);
@@ -892,7 +935,7 @@ export default function RecruiterPortal({
           ) : (
             <div className="divide-y divide-[#E0DFDC] dark:divide-[#30363D]">
               {searchResults.map((stu) => {
-                const stuCreds = credentials.filter(
+                const stuCreds = knownCredentials.filter(
                   (c) => c.studentUserId === stu.id && c.isPublic && c.state === 'Locked'
                 );
                 const avgScore =
@@ -914,9 +957,11 @@ export default function RecruiterPortal({
                         <span className="font-bold text-sm text-[#191919] dark:text-white">
                           {stu.name}
                         </span>
-                        <span className="px-2 py-0.5 rounded text-[11px] font-mono font-semibold bg-[#EBF3FB] text-[#0A66C2] dark:bg-[#0A66C2]/20 dark:text-[#58A6FF]">
-                          {stu.studentId}
-                        </span>
+                        {stu.studentId && (
+                          <span className="px-2 py-0.5 rounded text-[11px] font-mono font-semibold bg-[#EBF3FB] text-[#0A66C2] dark:bg-[#0A66C2]/20 dark:text-[#58A6FF]">
+                            {stu.studentId}
+                          </span>
+                        )}
                         <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
                           {avgScore}% Mastery ({stuCreds.length} SBTs)
                         </span>
@@ -965,6 +1010,7 @@ export default function RecruiterPortal({
           )}
         </section>
       )}
+      <OriginalViewerModal isOpen={Boolean(viewingOriginal)} credential={viewingOriginal} onClose={() => setViewingOriginal(null)} onNotify={onNotify} />
     </div>
   );
 }

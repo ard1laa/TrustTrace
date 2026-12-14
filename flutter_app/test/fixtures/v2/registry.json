@@ -1,0 +1,35 @@
+{
+  "institutions": [
+    {
+      "@context": [
+        "https://www.w3.org/ns/did/v1",
+        "https://w3id.org/security/jws/v1"
+      ],
+      "id": "did:trusttrace:institution:ipta901",
+      "name": "Universiti Contoh Malaysia",
+      "institutionCode": "IPTA901",
+      "verificationMethod": [
+        {
+          "id": "did:trusttrace:institution:ipta901#key-1",
+          "type": "JsonWebKey2020",
+          "controller": "did:trusttrace:institution:ipta901",
+          "publicKeyJwk": {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "rQ3gjmaLVd_PoVNu_lf18fbkD4EhSDGcgjQv6mmkaA8",
+            "y": "_Z2I60eRgJSlvKDy5dnOvjOfI29_ZlzzmUsA-Mw-ptM"
+          },
+          "publicKeyHex": "04ad0de08e668b55dfcfa1536efe57f5f1f6e40f812148319c82342fea69a4680ffd9d88eb47918094a5bca0f2e5d9cebe339f236f7f665cf3994b00f8cc3ea6d3",
+          "trusttraceKeyStatus": "active",
+          "created": "2026-12-01T02:40:31.831Z",
+          "retired": null,
+          "compromised": null
+        }
+      ],
+      "assertionMethod": [
+        "did:trusttrace:institution:ipta901#key-1"
+      ]
+    }
+  ],
+  "legacy": null
+}

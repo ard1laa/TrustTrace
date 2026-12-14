@@ -93,11 +93,12 @@ What the settings mean:
 | --- | --- | --- | --- |
 | `PORT` | keep `3001` | no | API port. The website and app expect 3001. |
 | `JWT_SECRET` | **when deployed** | **yes** | Signs sign-in sessions. Use a long random value: `openssl rand -hex 32`. |
-| `REGISTRAR_PRIVATE_SEED` | **when deployed** | **yes** | Registrar signing key. Never change it after issuing credentials. |
+| `KEYRING_ENCRYPTION_KEY` (or `KEYRING_ENCRYPTION_KEY_FILE`) | **to issue credentials** | **yes** | Encrypts each institution's signing key. Locally: `npm run keyring -- init-dev` (writes a mode-600 key file outside the project, `~/.trusttrace/`), then add the line it prints to `.env`. Each institution's key must then be set up once (Platform Operator or the institution's registrar). Without it, issuing is disabled (verification works). See [docs/STAGE9B.md](docs/STAGE9B.md). For a ready, isolated FYP demo with synthetic data and working keys (no `.env` change, never MongoDB), use `node scripts/demo.mjs` — see [docs/FYP_DEMO_GUIDE.md](docs/FYP_DEMO_GUIDE.md) (real sign-up emails via Gmail: [docs/EMAIL_SETUP.md](docs/EMAIL_SETUP.md)) and [docs/STAGE9C.md](docs/STAGE9C.md). |
+| `REGISTRAR_PRIVATE_SEED` | only if you used your own | **yes** | Legacy: only verifies credentials issued before Stage 5; it can no longer sign. |
 | `MONGODB_URI` | when deployed | **yes** | Cloud database instead of the local file. |
 | `DEVELOPER_ACCESS_KEY`, `DEVELOPER_EMAILS` | optional | yes / private | Unlock demo accounts (tap the version number 7×). |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_IOS_CLIENT_ID` | for Google sign-in | no (public IDs) | See §5a and [docs/SOCIAL_SIGN_IN.md](docs/SOCIAL_SIGN_IN.md). |
-| `APPLE_SERVICE_ID`, `APPLE_BUNDLE_ID` | for Apple sign-in | no | Needs a paid Apple Developer account; see the doc above. |
+| `EMAIL_TRANSPORT`, `RESEND_API_KEY`, `EMAIL_FROM`, `PUBLIC_APP_URL` | **for email sign-up** | `RESEND_API_KEY`: **yes** | Sends sign-up confirmation, email-change and claim emails through Resend. Unset: email sign-up is refused (Google sign-in still works). Locally, `EMAIL_TRANSPORT=outbox` writes the emails to `server/data/outbox/` instead. See `.env.example`. |
 | `GOOGLE_VISION_API_KEY` | **when deployed** | **yes** | Certificate text reading on non-Mac servers (§10). |
 | `GEMINI_API_KEY`, search keys | optional | **yes** | Extra scanner checks. |
 | `EVENT_CROSSCHECK` | optional | no | `off` for offline demos. |
@@ -195,8 +196,7 @@ xcrun devicectl device install app --device 00008103-001224103CD3C01E build/ios/
 | Stuck at "Installing and launching…" | Flutter is waiting to control Xcode. | Allow it (§5, step 5). |
 | "Can't reach the TrustTrace server" / cloud icon with a line through it | Wrong IP, different Wi-Fi, or server not running. | Check terminal 1; rebuild with the current IP. |
 | "…Google URL scheme doesn't match the server's GOOGLE_IOS_CLIENT_ID" | `GoogleSignIn.xcconfig` is wrong or missing. | `./start.sh check`, fix as in §5a, rebuild. |
-| Google/Apple buttons missing on the sign-in screen | The app couldn't reach the server yet (e.g. just after allowing Local Network). | It retries every 5 seconds by itself; check the server is running. |
-| Apple button greyed out with a "Developer note" | `APPLE_BUNDLE_ID` isn't set; Apple sign-in also needs a paid Apple Developer account. | See [docs/SOCIAL_SIGN_IN.md](docs/SOCIAL_SIGN_IN.md). |
+| Google button missing on the sign-in screen | The app couldn't reach the server yet (e.g. just after allowing Local Network). | It retries every 5 seconds by itself; check the server is running. |
 
 Camera QR scanning and the certificate camera need a real device (simulators have no camera). They work on both the iPhone and the iPad, upright or sideways.
 
@@ -246,7 +246,7 @@ cd ~/Downloads/TrustTrace/flutter_app && flutter pub get && flutter analyze && f
 
 On **any** Linux host:
 - set `GOOGLE_VISION_API_KEY`, or every certificate comes back "Unable to verify" and goes to a registrar;
-- set `JWT_SECRET`, `REGISTRAR_PRIVATE_SEED` and `MONGODB_URI`.
+- set `JWT_SECRET`, `KEYRING_ENCRYPTION_KEY` (keyring on a persistent disk) and `MONGODB_URI`.
 
 ## 11. Free up disk space
 
@@ -283,7 +283,7 @@ Automated checks:
 
 ```bash
 cd ~/Downloads/TrustTrace
-npm test                     # API tests: sessions, roles, profile, Google/Apple, scanner, QR (~1 min)
+npm test                     # API tests: sessions, roles, profile, Google, scanner, QR (~1 min)
 npm run build                # production website build
 npm run eval:scanner         # scanner accuracy on labelled synthetic samples
 cd flutter_app && flutter analyze && flutter test   # includes iPhone and iPad layouts, portrait and landscape
@@ -299,6 +299,6 @@ cd flutter_app && flutter analyze && flutter test   # includes iPhone and iPad l
 | Anything fails with "No space left on device" | Free space (§11), then retry. |
 | `flutter run` → CocoaPods error | `cd flutter_app/ios && pod install --repo-update`, then retry. |
 | `flutter run` → signing error | Xcode → open `flutter_app/ios/Runner.xcworkspace` → Runner → Signing & Capabilities → pick your Team. |
-| Release build: `'Flutter/Flutter.h' file not found` in sign_in_with_apple | Fixed in the Podfile. If it reappears: `cd flutter_app/ios && pod install`, then rebuild. |
+| Release build: `'Flutter/Flutter.h' file not found` in a plugin | Fixed in the Podfile (module verifier off). If it reappears: `cd flutter_app/ios && pod install`, then rebuild. |
 | `double-quoted include … in framework header` (Google pods, old error) | Fixed: those Google ML Kit pods are no longer used. If it reappears, run `cd flutter_app && flutter pub get && cd ios && pod install`. |
 | Settings / Edit profile showed a blank page | Fixed. If any screen ever fails, you now get a message with Reload instead of a blank page. |

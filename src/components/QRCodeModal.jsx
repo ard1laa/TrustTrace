@@ -1,43 +1,81 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
-import { X, Download, Copy, Check, ExternalLink, FileJson, WifiOff, Zap } from 'lucide-react';
-import { buildPortfolioPayload, encodePortfolioUrl, shareLink, MAX_QR_CREDENTIALS } from '../lib/portfolioQr.js';
+import { X, Download, Copy, Check, ExternalLink, FileJson, Zap, Loader2, WifiOff } from 'lucide-react';
+import { shareLink, buildOfflineQr, qrOrigin, refreshQrOrigin } from '../lib/portfolioQr.js';
+import { apiJson } from '../lib/api.js';
 import { resolveField } from '../../shared/skillTaxonomy.js';
 
-// Default: a short link QR (sparse, scans from a distance; the scanner fetches
-// and verifies the signed credentials). Offline mode embeds the signed claims
-// so a recruiter with no connection can still check them.
+// Two QR codes (src/lib/portfolioQr.js):
+//   Quick scan  — a short link issued by the server (expires after 30 days).
+//                 Sparse, scans from a distance; the page fetches and verifies
+//                 the signed credentials and their live status.
+//   Offline QR  — the signed Credential v2 data itself (no name, student ID or
+//                 email), checked on the scanning device even without a
+//                 connection; live status is added when it is online.
 export default function QRCodeModal({ isOpen, onClose, credential, student, credentials = [] }) {
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [copied, setCopied] = useState(false);
+  const [link, setLink] = useState(null);
+  const [linkError, setLinkError] = useState('');
   const [offlineMode, setOfflineMode] = useState(false);
   const isPortfolio = !credential;
-  const shortCode = isPortfolio ? student?.shareCode : credential?.shareCode;
-  const useShort = Boolean(shortCode) && !offlineMode;
 
-  const { url, payload } = useMemo(() => {
-    if (!isOpen || !student) return { url: '', payload: null };
-    if (useShort) return { url: shareLink(shortCode), payload: null };
-    const source = isPortfolio ? credentials.filter((c) => c.studentUserId === student.id) : [credential];
-    const p = buildPortfolioPayload(student, source);
-    return { url: encodePortfolioUrl(p), payload: p };
-  }, [isOpen, student, credential, credentials, isPortfolio, useShort, shortCode]);
-
+  const studentId = student?.id;
+  const credentialId = credential?.id;
+  // Booth mode: the Mac's current Wi-Fi address, so guests' phones can open the QR.
+  const [origin, setOrigin] = useState(qrOrigin);
   useEffect(() => {
-    if (!url) return;
-    // Short links get medium error correction: still sparse, and tolerant of glare on a phone screen.
-    QRCode.toDataURL(url, { width: 360, margin: 2, errorCorrectionLevel: useShort ? 'M' : 'L', color: { dark: '#0B1F33', light: '#FFFFFF' } })
-      .then(setQrDataUrl)
-      .catch(() => setQrDataUrl(''));
-  }, [url, useShort]);
+    if (!isOpen) return undefined;
+    let cancelled = false;
+    refreshQrOrigin().then((o) => !cancelled && setOrigin(o));
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
+  useEffect(() => {
+    if (!isOpen || !studentId) return undefined;
+    let cancelled = false;
+    setLink(null);
+    setLinkError('');
+    setQrDataUrl('');
+    apiJson('/api/share-links', { method: 'POST', body: credentialId ? { kind: 'credential', credentialId } : { kind: 'portfolio' } })
+      .then((data) => !cancelled && setLink(data))
+      .catch((err) => !cancelled && setLinkError(err.message || 'Could not create a share link.'));
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, studentId, credentialId]);
 
   useEffect(() => {
     if (!isOpen) setOfflineMode(false);
   }, [isOpen]);
 
+  const offline = useMemo(() => {
+    if (!isOpen || !student) return { url: '', count: 0, total: 0 };
+    const source = isPortfolio ? credentials.filter((c) => c.studentUserId === student.id) : [credential];
+    try {
+      return buildOfflineQr(source, origin);
+    } catch {
+      return { url: '', count: 0, total: 0 };
+    }
+  }, [isOpen, student, credential, credentials, isPortfolio, origin]);
+
+  const quickUrl = useMemo(() => (link?.code ? shareLink(link.code, origin) : ''), [link, origin]);
+  const url = offlineMode ? offline.url : quickUrl;
+
+  useEffect(() => {
+    setQrDataUrl('');
+    if (!url) return;
+    // Short links get medium error correction (sparse, tolerant of glare); the
+    // denser Offline QR uses low correction so it stays scannable.
+    QRCode.toDataURL(url, { width: 360, margin: 2, errorCorrectionLevel: offlineMode ? 'L' : 'M', color: { dark: '#0B1F33', light: '#FFFFFF' } })
+      .then(setQrDataUrl)
+      .catch(() => setQrDataUrl(''));
+  }, [url, offlineMode]);
+
   if (!isOpen) return null;
 
-  const offlineCount = payload?.c.length || 0;
+  const expiresOn = link?.expiresAt ? new Date(link.expiresAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '';
 
   const downloadPng = () => {
     const a = document.createElement('a');
@@ -79,33 +117,41 @@ export default function QRCodeModal({ isOpen, onClose, credential, student, cred
             </p>
           </div>
 
-          {shortCode && (
-            <div role="tablist" aria-label="QR type" className="segmented mx-auto">
-              <button role="tab" aria-selected={!offlineMode} onClick={() => setOfflineMode(false)} className={!offlineMode ? 'is-active' : ''}>
-                <Zap className="w-3.5 h-3.5" /> Quick scan
-              </button>
-              <button role="tab" aria-selected={offlineMode} onClick={() => setOfflineMode(true)} className={offlineMode ? 'is-active' : ''}>
-                <WifiOff className="w-3.5 h-3.5" /> Offline QR
-              </button>
-            </div>
-          )}
+          <div role="tablist" aria-label="QR type" className="segmented mx-auto">
+            <button role="tab" aria-selected={!offlineMode} onClick={() => setOfflineMode(false)} className={!offlineMode ? 'is-active' : ''}>
+              <Zap className="w-3.5 h-3.5" /> Quick scan
+            </button>
+            <button role="tab" aria-selected={offlineMode} onClick={() => setOfflineMode(true)} className={offlineMode ? 'is-active' : ''}>
+              <WifiOff className="w-3.5 h-3.5" /> Offline QR
+            </button>
+          </div>
 
           <div className="inline-block p-3 bg-white rounded-2xl shadow-soft border border-[#E0DFDC]">
             {qrDataUrl ? <img src={qrDataUrl} alt="Verification QR code" className="w-60 h-60 sm:w-64 sm:h-64" /> : <div className="w-60 h-60 skeleton" />}
           </div>
 
           <div className="flex items-start gap-2 text-left p-3 rounded-xl bg-[#F4F2EE] dark:bg-[#0D1117] text-xs">
-            {useShort ? <Zap className="w-4 h-4 text-[#0A66C2] shrink-0 mt-px" /> : <WifiOff className="w-4 h-4 text-[#0A66C2] shrink-0 mt-px" />}
+            {offlineMode ? (
+              <WifiOff className="w-4 h-4 text-[#0A66C2] shrink-0 mt-px" />
+            ) : linkError || link ? (
+              <Zap className="w-4 h-4 text-[#0A66C2] shrink-0 mt-px" />
+            ) : (
+              <Loader2 className="w-4 h-4 text-[#0A66C2] shrink-0 mt-px animate-spin" />
+            )}
             <span className="text-[#404040] dark:text-[#C9D1D9]">
-              {useShort
-                ? 'A short link that scans instantly, even from a distance. The recruiter’s device downloads your signed credentials and checks every signature and revocation status.'
-                : offlineCount > 0
-                ? `Contains ${offlineCount} signed credential${offlineCount === 1 ? '' : 's'} that can be verified offline${
-                    isPortfolio && credentials.filter((c) => c.studentUserId === student?.id && c.state === 'Locked' && c.isPublic !== false).length > MAX_QR_CREDENTIALS
-                      ? ` (your ${MAX_QR_CREDENTIALS} most recent)`
-                      : ''
-                  }. Revocation status is checked when the scanner is online.`
-                : 'No public, minted credentials yet — this QR links to your profile only.'}
+              {offlineMode
+                ? offline.count > 0
+                  ? `Contains ${offline.count} signed credential${offline.count === 1 ? '' : 's'}${offline.total > offline.count ? ` (your ${offline.count} most recent of ${offline.total})` : ''}, checked on the scanning device even without internet. No name, student ID or email is included. Revocation is checked only when the scanner is online.`
+                  : isPortfolio
+                  ? 'No issued credentials in the current format yet — use Quick scan.'
+                  : credential?.state !== 'Locked' || credential?.isPublic === false
+                  ? 'Only issued, public credentials can go into an Offline QR — use Quick scan.'
+                  : 'This credential was issued before the current signing format, so it can only be shared with Quick scan.'
+                : linkError
+                ? `${linkError} Connect to the internet and open this again.`
+                : !link
+                ? 'Creating a secure share link…'
+                : `A short link that scans instantly, even from a distance. The recruiter’s device downloads your signed credentials and checks every signature and revocation status. This link expires on ${expiresOn}.`}
             </span>
           </div>
 
@@ -133,7 +179,7 @@ export default function QRCodeModal({ isOpen, onClose, credential, student, cred
             </button>
           </div>
 
-          <a href={url} target="_blank" rel="noreferrer" className="linkedin-btn-primary w-full py-2.5 text-xs">
+          <a href={url || undefined} target="_blank" rel="noreferrer" aria-disabled={!url} className="linkedin-btn-primary w-full py-2.5 text-xs">
             Preview what recruiters see <ExternalLink className="w-3.5 h-3.5" />
           </a>
         </div>

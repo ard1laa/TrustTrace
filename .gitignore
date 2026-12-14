@@ -13,3 +13,7 @@ test-data/scanner/report.json
 test-data/scanner/real/*
 !test-data/scanner/real/README.md
 !test-data/scanner/real/manifest.example.json
+
+# Stage 7: local Besu development network — node keys, dev accounts, chain data,
+# logs and deployment records are generated locally and never committed.
+blockchain/data/

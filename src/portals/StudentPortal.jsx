@@ -11,14 +11,20 @@ import {
   UserCog,
   Copy,
   Check,
-  UserCheck
+  UserCheck,
+  Loader2,
+  FileText,
+  Users,
+  Lock
 } from 'lucide-react';
 import CompetencyRadarChart from '../components/CompetencyRadarChart.jsx';
 import D3CompetencyGraph from '../components/D3CompetencyGraph.jsx';
 import Avatar from '../components/Avatar.jsx';
 import { resolveField, axisForCredential, axisColor } from '../../shared/skillTaxonomy.js';
 import { CredentialTags } from '../components/CredentialTags.jsx';
-import { shareLink } from '../lib/portfolioQr.js';
+import { shareLink, refreshQrOrigin } from '../lib/portfolioQr.js';
+import { apiJson, setOriginalSharing } from '../lib/api.js';
+import OriginalViewerModal from '../components/OriginalViewerModal.jsx';
 
 export default function StudentPortal({
   student,
@@ -30,10 +36,27 @@ export default function StudentPortal({
   onOpenProfileModal,
   onTogglePrivacy,
   onToggleTalentVisibility,
-  onDeleteCredential
+  onDeleteCredential,
+  onNotify
 }) {
   const [domainFilter, setDomainFilter] = useState('ALL');
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copyingLink, setCopyingLink] = useState(false);
+  const [viewingOriginal, setViewingOriginal] = useState(null);
+  const [sharingBusy, setSharingBusy] = useState(null);
+
+  // Recruiter access to the original file: off until the student turns it on.
+  const toggleOriginalSharing = async (cred) => {
+    setSharingBusy(cred.id);
+    try {
+      const data = await setOriginalSharing(cred.id, !cred.original?.sharedWithRecruiters);
+      onNotify?.(data.message);
+    } catch (err) {
+      onNotify?.(err.message || 'Could not change sharing.', { tone: 'warn' });
+    } finally {
+      setSharingBusy(null);
+    }
+  };
 
   const field = resolveField(student?.fieldOfStudy || student?.program);
   const studentCreds = credentials.filter((c) => c.studentUserId === student?.id);
@@ -51,13 +74,27 @@ export default function StudentPortal({
 
   const isVisibleInSearch = student?.visibleInTalentSearch !== false;
 
-  const handleCopyPortfolioLink = () => {
-    const shareUrl = student?.shareCode
-      ? shareLink(student.shareCode)
-      : `${window.location.origin}/verify?did=${encodeURIComponent(student?.did || '')}`;
-    navigator.clipboard?.writeText(shareUrl).catch(() => {});
-    setCopiedLink(true);
-    setTimeout(() => setCopiedLink(false), 2200);
+  // Copies a new 30-day share link for this student's own portfolio (issued by
+  // the server, like the QR code), never the old permanent code.
+  const handleCopyPortfolioLink = async () => {
+    if (copyingLink) return;
+    setCopyingLink(true);
+    const linkPromise = apiJson('/api/share-links', { method: 'POST', body: { kind: 'portfolio' } }).then(async (d) => shareLink(d.code, await refreshQrOrigin()));
+    try {
+      // Safari only allows clipboard writes during the click, so hand it a pending value.
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        await navigator.clipboard.write([new ClipboardItem({ 'text/plain': linkPromise.then((url) => new Blob([url], { type: 'text/plain' })) })]);
+      } else {
+        await navigator.clipboard.writeText(await linkPromise);
+      }
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2200);
+    } catch (err) {
+      const url = await linkPromise.catch(() => '');
+      onNotify?.(url ? `Couldn't copy automatically. Your link (valid for 30 days): ${url}` : err.message || 'Could not create a share link.', { tone: 'warn', duration: 9000 });
+    } finally {
+      setCopyingLink(false);
+    }
   };
 
   return (
@@ -91,10 +128,16 @@ export default function StudentPortal({
 
               <button
                 onClick={handleCopyPortfolioLink}
+                disabled={copyingLink}
                 className="linkedin-btn-neutral text-xs py-1.5 px-3"
-                title="Copy Candidate Portfolio Link / DID for Recruiters"
+                title="Copy a portfolio link for recruiters (valid for 30 days)"
               >
-                {copiedLink ? (
+                {copyingLink ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Share Link / DID</span>
+                  </>
+                ) : copiedLink ? (
                   <>
                     <Check className="w-3.5 h-3.5 text-emerald-600" />
                     <span>Link Copied</span>
@@ -279,6 +322,18 @@ export default function StudentPortal({
                               {isRevoked ? 'Revoked' : isDraft ? 'Pending Admin' : 'Verified'}
                             </span>
                           </div>
+                          {/* Review status, only when there is something the student should know. */}
+                          {cred.review?.status === 'awaiting_institution' ? (
+                            <p className="text-[11px] text-amber-700 dark:text-amber-300 pt-0.5">
+                              Waiting for your institution: choose it in Settings → Profile (or request it if it isn’t listed) so a registrar can review this.
+                            </p>
+                          ) : cred.review?.status === 'conflict' ? (
+                            <p className="text-[11px] text-amber-700 dark:text-amber-300 pt-0.5">
+                              The two institutions reviewing this disagreed; the Platform Operator is making the final decision.
+                            </p>
+                          ) : isRevoked && cred.revocationReason ? (
+                            <p className="text-[11px] text-red-700 dark:text-red-300 pt-0.5">{cred.revocationReason}</p>
+                          ) : null}
                         </div>
                       </div>
 
@@ -311,6 +366,36 @@ export default function StudentPortal({
                             </>
                           )}
                         </button>
+
+                        {cred.original?.available && (
+                          <>
+                            <button
+                              onClick={() => setViewingOriginal(cred)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium text-[#0A66C2] dark:text-[#58A6FF] hover:bg-[#EBF3FB] dark:hover:bg-[#0A66C2]/15 transition-all"
+                            >
+                              <FileText className="w-3.5 h-3.5" />
+                              <span>Original</span>
+                            </button>
+                            <button
+                              onClick={() => toggleOriginalSharing(cred)}
+                              disabled={sharingBusy === cred.id}
+                              aria-pressed={Boolean(cred.original.sharedWithRecruiters)}
+                              title={
+                                cred.original.sharedWithRecruiters
+                                  ? 'Approved recruiters can view the original file. Click to stop sharing it.'
+                                  : 'Only you and reviewing registrars can view the original file. Click to share it with approved recruiters.'
+                              }
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold border transition-all disabled:opacity-50 ${
+                                cred.original.sharedWithRecruiters
+                                  ? 'border-emerald-500/40 text-emerald-700 dark:text-emerald-300 bg-emerald-500/10'
+                                  : 'border-[#E0DFDC] dark:border-[#30363D] text-[#666666] dark:text-[#8B949E]'
+                              }`}
+                            >
+                              {cred.original.sharedWithRecruiters ? <Users className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+                              <span>{cred.original.sharedWithRecruiters ? 'Original shared' : 'Original private'}</span>
+                            </button>
+                          </>
+                        )}
 
                         <button
                           onClick={() => onOpenProofModal(cred)}
@@ -367,6 +452,7 @@ export default function StudentPortal({
           </div>
         </div>
       </div>
+      <OriginalViewerModal isOpen={Boolean(viewingOriginal)} credential={viewingOriginal} onClose={() => setViewingOriginal(null)} onNotify={onNotify} />
     </div>
   );
 }
